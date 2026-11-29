@@ -60,6 +60,30 @@ class PipelineSplit:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class FullStackPlan:
+    """Block, cache, and guidance boundaries when each GPU holds the full transformer stack."""
+    block_count: int
+    cache_start: int
+    cache_end: int
+    stg_start: int
+    has_stg: bool
+
+    def describe(self):
+        return (
+            f"{self.block_count} blocks full-replica (0-{self.block_count - 1}), "
+            f"cache {self.cache_start}-{self.cache_end - 1}, "
+            f"mid-stack start {self.stg_start if self.has_stg else 'unused'}"
+        )
+
+
+def has_guidance_passes(settings):
+    """Which guidance passes the settings enable: mid-stack (STG) and modality isolation."""
+    stg = settings.stg_scale != 0.0 or settings.audio_stg_scale != 0.0
+    modality = settings.modality_scale != 1.0 or settings.audio_modality_scale != 1.0
+    return stg, modality
+
+
 def plan_split(block_count, settings, cache_settings):
     has_stg, has_modality = has_guidance_passes(settings)
     stg_start = min(settings.stg_blocks) if has_stg else block_count
@@ -85,9 +109,31 @@ def plan_split(block_count, settings, cache_settings):
     )
 
 
+def plan_full_stack(block_count, settings, cache_settings):
+    has_stg, _ = has_guidance_passes(settings)
+    stg_start = min(settings.stg_blocks) if has_stg else block_count
+    cache_start = cache_settings.leading_blocks
+    cache_end = block_count - cache_settings.tail_blocks
+    if not 0 <= cache_start <= cache_end <= block_count:
+        raise ValueError(
+            f"Cache region [{cache_start}, {cache_end}) does not fit inside {block_count} blocks."
+        )
+    if has_stg and not 0 <= stg_start < block_count:
+        raise ValueError(
+            f"Mid-stack guidance start block {stg_start} does not fit inside {block_count} blocks."
+        )
+    return FullStackPlan(
+        block_count=block_count,
+        cache_start=cache_start,
+        cache_end=cache_end,
+        stg_start=stg_start,
+        has_stg=has_stg,
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class PassPlan:
-    """One transformer pass over the block stack within a step"""
+    """One transformer pass over the block stack within a step."""
     name: str
     code: int
     batch: int
@@ -109,19 +155,8 @@ class PassPlan:
         )
 
 
-def has_guidance_passes(settings):
-    """Which guidance passes the settings enable: mid-stack (STG) and modality isolation."""
-    stg = settings.stg_scale != 0.0 or settings.audio_stg_scale != 0.0
-    modality = settings.modality_scale != 1.0 or settings.audio_modality_scale != 1.0
-    return stg, modality
-
-
-def step_passes(settings, split):
-    """The passes one step runs, in the order both GPUs execute and send them.
-
-    The order is fixed because the CFG pass takes the step-wide cache decision and every
-    later pass follows it.
-    """
+def step_passes(settings, plan):
+    """The passes one step runs, in execution order"""
     stg, modality = has_guidance_passes(settings)
     text_guidance = uses_text_guidance(settings)
     passes = [
@@ -130,9 +165,9 @@ def step_passes(settings, split):
             code=PASS_CFG,
             batch=2 if text_guidance else 1,
             start_block=0,
-            captures=stg and split.stg_start > 0,
+            captures=stg and plan.stg_start > 0,
             isolates_modalities=False,
-            cached=split.cache_start > 0,
+            cached=plan.cache_start > 0,
         )
     ]
     if stg:
@@ -141,7 +176,7 @@ def step_passes(settings, split):
                 name="stg",
                 code=PASS_STG,
                 batch=1,
-                start_block=split.stg_start,
+                start_block=plan.stg_start,
                 captures=False,
                 isolates_modalities=False,
                 cached=False,
@@ -156,15 +191,15 @@ def step_passes(settings, split):
                 start_block=0,
                 captures=False,
                 isolates_modalities=True,
-                cached=split.cache_start > 0,
+                cached=plan.cache_start > 0,
             )
         )
     return tuple(passes)
 
 
-def stg_pass_after_decision(passes, split, reuse) -> Optional[PassPlan]:
+def stg_pass_after_decision(passes, plan, reuse) -> Optional[PassPlan]:
     """The mid-stack (STG) pass to run, now that the CFG pass has made the cache decision."""
-    template = next((plan for plan in passes if plan.name == "stg"), None)
+    template = next((candidate for candidate in passes if candidate.name == "stg"), None)
     if template is None:
         return None
-    return dataclasses.replace(template, start_block=0 if reuse else split.stg_start)
+    return dataclasses.replace(template, start_block=0 if reuse else plan.stg_start)

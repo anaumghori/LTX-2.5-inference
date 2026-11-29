@@ -1,9 +1,12 @@
 import torch
 import torch.nn as nn
 
+from src.logging_utils import get_logger
 from src.model.common import PixArtAlphaCombinedTimestepSizeEmbeddings
 
-TEMPORAL_TILE_LATENT_FRAMES = 37
+logger = get_logger(__name__)
+
+TEMPORAL_TILE_LATENT_FRAMES = 16
 TEMPORAL_OVERLAP_LATENT_FRAMES = 2
 
 
@@ -53,15 +56,31 @@ class VideoCausalConv3d(nn.Module):
 
     def forward(self, hidden_states, causal=True):
         time_kernel_size = self.kernel_size[0]
-        if causal:
-            # Repeat the first frame backward so the convolution window never reaches
-            # past the current frame, which keeps streaming generation causal.
-            pad_left = hidden_states[:, :, :1, :, :].repeat((1, 1, time_kernel_size - 1, 1, 1))
-            hidden_states = torch.concatenate([pad_left, hidden_states], dim=2)
-        else:
-            pad_left = hidden_states[:, :, :1, :, :].repeat((1, 1, (time_kernel_size - 1) // 2, 1, 1))
-            pad_right = hidden_states[:, :, -1:, :, :].repeat((1, 1, (time_kernel_size - 1) // 2, 1, 1))
-            hidden_states = torch.concatenate([pad_left, hidden_states, pad_right], dim=2)
+        if time_kernel_size > 1:
+            batch_size, channels, num_frames, height, width = hidden_states.shape
+            left_pad = time_kernel_size - 1 if causal else (time_kernel_size - 1) // 2
+            right_pad = 0 if causal else (time_kernel_size - 1) // 2
+            memory_format = (
+                torch.channels_last_3d
+                if hidden_states.is_contiguous(memory_format=torch.channels_last_3d)
+                else torch.contiguous_format
+            )
+            # Allocate directly in the incoming memory format to avoid .repeat() + torch.cat()
+            # temporaries and keep channels_last_3d intact through the decoder stack.
+            padded = torch.empty(
+                (batch_size, channels, left_pad + num_frames + right_pad, height, width),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+                memory_format=memory_format,
+            )
+            if left_pad > 0:
+                padded[:, :, :left_pad].copy_(hidden_states[:, :, :1].expand(-1, -1, left_pad, -1, -1))
+            padded[:, :, left_pad : left_pad + num_frames].copy_(hidden_states)
+            if right_pad > 0:
+                padded[:, :, left_pad + num_frames :].copy_(
+                    hidden_states[:, :, -1:].expand(-1, -1, right_pad, -1, -1)
+                )
+            hidden_states = padded
         return self.conv(hidden_states)
 
 
@@ -85,7 +104,7 @@ class VideoResnetBlock3d(nn.Module):
         out_channels = out_channels or in_channels
         if non_linearity != "swish":
             raise ValueError(f"Unsupported non_linearity {non_linearity!r}, only 'swish' is implemented.")
-        self.nonlinearity = nn.SiLU()
+        self.nonlinearity = nn.SiLU(inplace=True)
         self.norm1 = PerChannelRMSNorm()
         self.conv1 = VideoCausalConv3d(
             in_channels=in_channels,
@@ -148,7 +167,8 @@ class VideoResnetBlock3d(nn.Module):
             inputs = self.norm3(inputs.movedim(1, -1)).movedim(-1, 1)
         if self.conv_shortcut is not None:
             inputs = self.conv_shortcut(inputs)
-        return hidden_states + inputs
+        hidden_states.add_(inputs)
+        return hidden_states
 
 
 class VideoDownsampler3d(nn.Module):
@@ -210,25 +230,46 @@ class VideoUpsampler3d(nn.Module):
             spatial_padding_mode=spatial_padding_mode,
         )
 
-    def forward(self, hidden_states, causal=True):
-        batch_size, num_channels, num_frames, height, width = hidden_states.shape
-        if self.residual:
-            residual = hidden_states.reshape(
-                batch_size, -1, self.stride[0], self.stride[1], self.stride[2], num_frames, height, width
-            )
-            residual = residual.permute(0, 1, 5, 2, 6, 3, 7, 4).flatten(6, 7).flatten(4, 5).flatten(2, 3)
-            repeats = (self.stride[0] * self.stride[1] * self.stride[2]) // self.upscale_factor
-            residual = residual.repeat(1, repeats, 1, 1, 1)
-            residual = residual[:, :, self.stride[0] - 1:]
-        hidden_states = self.conv(hidden_states, causal=causal)
-        hidden_states = hidden_states.reshape(
-            batch_size, -1, self.stride[0], self.stride[1], self.stride[2], num_frames, height, width
+    def _shuffle_ndhwc(self, tensor, batch_size, num_frames, height, width):
+        st, sh, sw = self.stride
+        shuffled = tensor.permute(0, 2, 3, 4, 1).unflatten(-1, (-1, st, sh, sw))
+        shuffled = shuffled.permute(0, 1, 5, 2, 6, 3, 7, 4).reshape(
+            batch_size, num_frames * st, height * sh, width * sw, -1
         )
-        hidden_states = hidden_states.permute(0, 1, 5, 2, 6, 3, 7, 4).flatten(6, 7).flatten(4, 5).flatten(2, 3)
-        hidden_states = hidden_states[:, :, self.stride[0] - 1:]
+        return shuffled[:, st - 1 :].contiguous()
+
+    def forward(self, hidden_states, causal=True):
+        batch_size, _, num_frames, height, width = hidden_states.shape
+        conv_out = self.conv(hidden_states, causal=causal)
+        st, sh, sw = self.stride
+        repeats = (st * sh * sw) // self.upscale_factor
+        if conv_out.is_contiguous(memory_format=torch.channels_last_3d):
+            conv_out_ndhwc = self._shuffle_ndhwc(conv_out, batch_size, num_frames, height, width)
+            del conv_out
+            if self.residual:
+                residual_ndhwc = self._shuffle_ndhwc(hidden_states, batch_size, num_frames, height, width)
+                del hidden_states
+                if repeats == 1:
+                    conv_out_ndhwc.add_(residual_ndhwc)
+                else:
+                    conv_out_ndhwc.unflatten(-1, (repeats, -1)).add_(residual_ndhwc.unsqueeze(-2))
+                del residual_ndhwc
+            return conv_out_ndhwc.permute(0, 4, 1, 2, 3)
+        conv_out = conv_out.reshape(batch_size, -1, st, sh, sw, num_frames, height, width)
+        conv_out = conv_out.permute(0, 1, 5, 2, 6, 3, 7, 4).flatten(6, 7).flatten(4, 5).flatten(2, 3)
+        conv_out = conv_out[:, :, st - 1:]
         if self.residual:
-            hidden_states = hidden_states + residual
-        return hidden_states
+            residual = hidden_states.reshape(batch_size, -1, st, sh, sw, num_frames, height, width)
+            del hidden_states
+            residual = residual.permute(0, 1, 5, 2, 6, 3, 7, 4).flatten(6, 7).flatten(4, 5).flatten(2, 3)
+            residual = residual[:, :, st - 1:]
+            if repeats == 1:
+                conv_out.add_(residual)
+            else:
+                conv_out = conv_out.clone()
+                conv_out.unflatten(1, (repeats, -1)).add_(residual.unsqueeze(1))
+            del residual
+        return conv_out
 
 
 class VideoDownBlock3d(nn.Module):
@@ -611,6 +652,8 @@ class VideoDecoder3d(nn.Module):
 
     def forward(self, hidden_states, temb=None, causal=None, generator=None):
         causal = self.is_causal if causal is None else causal
+        if hidden_states.device.type == "cuda":
+            hidden_states = hidden_states.to(memory_format=torch.channels_last_3d)
         hidden_states = self.conv_in(hidden_states, causal=causal)
         if self.timestep_scale_multiplier is not None:
             temb = temb * self.timestep_scale_multiplier
@@ -632,7 +675,7 @@ class VideoDecoder3d(nn.Module):
         p = self.patch_size
         p_t = self.patch_size_t
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
-        hidden_states = hidden_states.reshape(batch_size, -1, p_t, p, p, num_frames, height, width)
+        hidden_states = hidden_states.contiguous().reshape(batch_size, -1, p_t, p, p, num_frames, height, width)
         return hidden_states.permute(0, 1, 5, 2, 6, 4, 7, 3).flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
 
@@ -640,22 +683,26 @@ class VideoVAE(nn.Module):
     """Compress video into latents and rebuild it, tracking normalization stats.
     Compression ratios are read from the config.
     """
-    def __init__(self, config):
+    def __init__(self, config, with_encoder=True):
         super().__init__()
         self.config = config
-        self.encoder = VideoEncoder3d(
-            in_channels=config.in_channels,
-            out_channels=config.latent_channels,
-            block_out_channels=config.block_out_channels,
-            down_block_types=config.down_block_types,
-            spatio_temporal_scaling=config.spatio_temporal_scaling,
-            layers_per_block=config.layers_per_block,
-            downsample_type=config.downsample_type,
-            patch_size=config.patch_size,
-            patch_size_t=config.patch_size_t,
-            resnet_norm_eps=config.resnet_norm_eps,
-            is_causal=config.encoder_causal,
-            spatial_padding_mode=config.encoder_spatial_padding_mode,
+        self.encoder = (
+            VideoEncoder3d(
+                in_channels=config.in_channels,
+                out_channels=config.latent_channels,
+                block_out_channels=config.block_out_channels,
+                down_block_types=config.down_block_types,
+                spatio_temporal_scaling=config.spatio_temporal_scaling,
+                layers_per_block=config.layers_per_block,
+                downsample_type=config.downsample_type,
+                patch_size=config.patch_size,
+                patch_size_t=config.patch_size_t,
+                resnet_norm_eps=config.resnet_norm_eps,
+                is_causal=config.encoder_causal,
+                spatial_padding_mode=config.encoder_spatial_padding_mode,
+            )
+            if with_encoder
+            else None
         )
         self.decoder = VideoDecoder3d(
             in_channels=config.latent_channels,
@@ -682,56 +729,66 @@ class VideoVAE(nn.Module):
         self.temporal_compression_ratio = config.temporal_compression_ratio
 
     def encode(self, x):
+        if self.encoder is None:
+            raise RuntimeError(
+                "VideoVAE encoder is not loaded; load it before encoding a reference image."
+            )
         return self.encoder(x)
 
     def decode(self, z, temb=None, generator=None):
         """Decode latents into video frames, optionally modulated by a timestep embedding."""
-        if not self.decoder.is_causal or z.shape[2] <= TEMPORAL_TILE_LATENT_FRAMES:
+        if z.shape[2] <= TEMPORAL_TILE_LATENT_FRAMES:
             return self.decoder(z, temb, generator=generator)
         return self._decode_tiled(z, temb=temb, generator=generator)
 
     def _decode_tiled(self, z, temb=None, generator=None):
-        """Decode long clips in overlapping causal temporal chunks to bound peak activation memory."""
+        """Decode long clips in overlapping temporal chunks to bound peak activation memory."""
         batch_size, _, num_latent_frames, latent_h, latent_w = z.shape
         scale = self.temporal_compression_ratio
         spatial_scale = self.spatial_compression_ratio
         num_output_frames = 1 + (num_latent_frames - 1) * scale
         stride = TEMPORAL_TILE_LATENT_FRAMES - TEMPORAL_OVERLAP_LATENT_FRAMES
-        starts = list(range(0, num_latent_frames - TEMPORAL_OVERLAP_LATENT_FRAMES, stride))
-        if not starts:
-            starts = [0]
-        ends = [min(start + TEMPORAL_TILE_LATENT_FRAMES, num_latent_frames) for start in starts]
-        if ends[-1] < num_latent_frames:
-            starts.append(max(0, num_latent_frames - TEMPORAL_TILE_LATENT_FRAMES))
-            ends.append(num_latent_frames)
+        num_tiles = (
+            num_latent_frames + TEMPORAL_TILE_LATENT_FRAMES - 2 * TEMPORAL_OVERLAP_LATENT_FRAMES - 1
+        ) // stride
+        raw_starts = [i * stride for i in range(num_tiles)]
+        ends = [min(start + TEMPORAL_TILE_LATENT_FRAMES, num_latent_frames) for start in raw_starts]
+        ends[-1] = num_latent_frames
+        logger.debug(
+            f"Tiled VAE decode: latent={tuple(z.shape)}, output_frames={num_output_frames}, "
+            f"tiles={num_tiles}, tile_latents={TEMPORAL_TILE_LATENT_FRAMES}, "
+            f"overlap_latents={TEMPORAL_OVERLAP_LATENT_FRAMES}, causal={self.decoder.is_causal}"
+        )
         output = torch.zeros(
             (batch_size, self.config.out_channels, num_output_frames, latent_h * spatial_scale, latent_w * spatial_scale),
             device=z.device,
             dtype=z.dtype,
         )
         weights = torch.zeros((1, 1, num_output_frames, 1, 1), device=z.device, dtype=torch.float32)
-        for index, (start, end) in enumerate(zip(starts, ends)):
-            causal_start = start - 1 if index > 0 else 0
+        for index, (raw_start, end) in enumerate(zip(raw_starts, ends)):
+            tile_start = raw_start - 1 if index > 0 else 0
+            left_ramp_latents = TEMPORAL_OVERLAP_LATENT_FRAMES + 1 if index > 0 else 0
+            right_ramp_latents = TEMPORAL_OVERLAP_LATENT_FRAMES if index < num_tiles - 1 else 0
             tile = self.decoder(
-                z[:, :, causal_start:end].contiguous(),
+                z[:, :, tile_start:end].contiguous(),
                 temb,
                 generator=generator,
             )
-            out_start = causal_start * scale
+            out_start = tile_start * scale
             out_end = 1 + (end - 1) * scale
             tile_len = out_end - out_start
             if tile.shape[2] != tile_len:
                 raise RuntimeError(
-                    f"Tiled VAE decode produced {tile.shape[2]} frames for slice [{causal_start}, {end}), "
+                    f"Tiled VAE decode produced {tile.shape[2]} frames for slice [{tile_start}, {end}), "
                     f"expected {tile_len}."
                 )
             mask = torch.ones(tile_len, device=z.device, dtype=torch.float32)
-            if index > 0:
-                left = 1 + (ends[index - 1] - start) * scale
-                mask[:left] *= torch.linspace(0.0, 1.0, left + 1, device=z.device, dtype=torch.float32)[:-1]
-            if index < len(starts) - 1:
-                right = 1 + (end - starts[index + 1]) * scale
-                mask[-right:] *= torch.linspace(1.0, 0.0, right + 1, device=z.device, dtype=torch.float32)[:-1]
+            if left_ramp_latents > 0:
+                left_px = 1 + (left_ramp_latents - 1) * scale
+                mask[:left_px] *= torch.linspace(0.0, 1.0, left_px + 1, device=z.device, dtype=torch.float32)[:-1]
+            if right_ramp_latents > 0:
+                right_px = right_ramp_latents * scale
+                mask[-right_px:] *= torch.linspace(1.0, 0.0, right_px + 2, device=z.device, dtype=torch.float32)[1:-1]
             mask_view = mask.view(1, 1, -1, 1, 1)
             tile.mul_(mask_view.to(tile.dtype))
             output[:, :, out_start:out_end].add_(tile)

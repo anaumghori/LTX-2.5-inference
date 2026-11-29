@@ -207,13 +207,13 @@ def apply_lora(root, entries, scale=1.0):
         raise
     if skipped:
         logger.debug(
-            f"LoRA skipped {len(skipped)} of {len(entries)} targets that this half does not hold "
+            f"LoRA skipped {len(skipped)} of {len(entries)} targets that this module does not hold "
             f"(first: {skipped[0]})"
         )
     if entries and not originals:
         raise ValueError(
-            f"LoRA matched none of its {len(entries)} targets in this half, so the adapter does not belong to it"
+            f"LoRA matched none of its {len(entries)} targets in this module, so the adapter does not belong to it"
         )
     logger.debug(
-        f"Applied LoRA to {len(originals)} of {len(entries)} targets with scale {scale}, {len(skipped)} held by the peer"
+        f"Applied LoRA to {len(originals)} of {len(entries)} targets with scale {scale}, {len(skipped)} outside this module"
     )

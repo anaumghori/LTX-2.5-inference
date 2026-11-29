@@ -1,9 +1,13 @@
 import copy
 import dataclasses
+from pathlib import Path
+import imageio.v2 as imageio
 import numpy as np
+import torch
+import torch.nn.functional as F
 
 from src.model.common import resolve_num_frames
-from src.model.scheduler import FlowMatchEulerScheduler, calculate_shift, retrieve_timesteps
+from src.model.scheduler import FlowMatchEulerScheduler, calculate_shift, rescale_noise_cfg, retrieve_timesteps
 
 
 def select_positive_branch(tensor, text_guidance):
@@ -253,3 +257,99 @@ def renoise_packed_latents(latents, noise_scale, noise):
             f"Refinement noise has shape {tuple(noise.shape)} but the latents have {tuple(latents.shape)}."
         )
     return noise_scale * noise + (1 - noise_scale) * latents
+
+
+def preprocess_reference_image(image_path, height, width, device, dtype):
+    """Load, cover-crop, and normalize a reference image on CPU before moving target-sized pixels to GPU."""
+    if not Path(image_path).is_file():
+        raise FileNotFoundError(f"Reference image not found: {image_path}")
+    image = imageio.imread(image_path)
+    if image.ndim == 2:
+        image = image[:, :, None].repeat(3, axis=2)
+    image = image[:, :, :3]
+    tensor = torch.from_numpy(image).to(dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)
+    tensor = tensor / 255.0 * 2.0 - 1.0
+    cover_scale = max(height / tensor.shape[2], width / tensor.shape[3])
+    resized_h = max(1, round(tensor.shape[2] * cover_scale))
+    resized_w = max(1, round(tensor.shape[3] * cover_scale))
+    tensor = F.interpolate(tensor, size=(resized_h, resized_w), mode="bilinear", align_corners=False)
+    top = (resized_h - height) // 2
+    left = (resized_w - width) // 2
+    tensor = tensor[:, :, top:top + height, left:left + width]
+    return tensor.unsqueeze(2).to(device=device, dtype=dtype)
+
+
+def combine_guided_step(
+    latents,
+    audio_latents,
+    predictions,
+    settings,
+    text_guidance,
+    step_index,
+    timestep,
+    scheduler,
+    audio_scheduler,
+    *,
+    ref_mask=None,
+    ref_tokens=None,
+    tokens_per_frame=0,
+):
+    """Combine a step's pass predictions into one guided Euler step and pin any reference frame."""
+    video_velocity, audio_velocity = predictions["cfg"]
+    video_velocity = video_velocity.float()
+    audio_velocity = audio_velocity.float()
+    if text_guidance:
+        video_velocity_negative, video_velocity_positive = video_velocity.chunk(2)
+        audio_velocity_negative, audio_velocity_positive = audio_velocity.chunk(2)
+    else:
+        video_velocity_positive = video_velocity
+        audio_velocity_positive = audio_velocity
+    video_sigma = scheduler.sigmas[step_index]
+    audio_sigma = audio_scheduler.sigmas[step_index]
+    video_x0 = latents - video_velocity_positive * video_sigma
+    audio_x0 = audio_latents - audio_velocity_positive * audio_sigma
+    if text_guidance:
+        video_x0_negative = latents - video_velocity_negative * video_sigma
+        audio_x0_negative = audio_latents - audio_velocity_negative * audio_sigma
+        video_cfg_delta = (settings.guidance_scale - 1) * (video_x0 - video_x0_negative)
+        audio_cfg_delta = (settings.audio_guidance_scale - 1) * (audio_x0 - audio_x0_negative)
+    else:
+        video_cfg_delta = audio_cfg_delta = 0
+    if "stg" in predictions:
+        video_velocity_stg, audio_velocity_stg = predictions["stg"]
+        video_x0_stg = latents - video_velocity_stg.float() * video_sigma
+        audio_x0_stg = audio_latents - audio_velocity_stg.float() * audio_sigma
+        video_stg_delta = settings.stg_scale * (video_x0 - video_x0_stg)
+        audio_stg_delta = settings.audio_stg_scale * (audio_x0 - audio_x0_stg)
+    else:
+        video_stg_delta = audio_stg_delta = 0
+    if "modality" in predictions:
+        video_velocity_modality, audio_velocity_modality = predictions["modality"]
+        video_x0_modality = latents - video_velocity_modality.float() * video_sigma
+        audio_x0_modality = audio_latents - audio_velocity_modality.float() * audio_sigma
+        video_modality_delta = (settings.modality_scale - 1) * (video_x0 - video_x0_modality)
+        audio_modality_delta = (settings.audio_modality_scale - 1) * (audio_x0 - audio_x0_modality)
+    else:
+        video_modality_delta = audio_modality_delta = 0
+    video_guided_x0 = rescale_noise_cfg(
+        video_x0 + video_cfg_delta + video_stg_delta + video_modality_delta,
+        video_x0,
+        guidance_rescale=settings.guidance_rescale,
+    )
+    audio_guided_x0 = rescale_noise_cfg(
+        audio_x0 + audio_cfg_delta + audio_stg_delta + audio_modality_delta,
+        audio_x0,
+        guidance_rescale=settings.audio_guidance_rescale,
+    )
+    video_guided_velocity = (latents - video_guided_x0) / video_sigma
+    audio_guided_velocity = (audio_latents - audio_guided_x0) / audio_sigma
+    latents = scheduler.step(video_guided_velocity, timestep, latents)
+    audio_latents = audio_scheduler.step(audio_guided_velocity, timestep, audio_latents)
+    if ref_mask is not None and ref_tokens is not None:
+        # The reference frame is the leading token block, so the blend runs in packed
+        # space: strength 1.0 pins it exactly and lower values let it drift.
+        latents[:, :tokens_per_frame] = (
+            settings.image_strength * ref_tokens
+            + (1 - settings.image_strength) * latents[:, :tokens_per_frame]
+        )
+    return latents, audio_latents

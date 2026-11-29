@@ -5,17 +5,15 @@ from datetime import timedelta
 import faulthandler
 import multiprocessing.connection
 import os
-from pathlib import Path
 import queue
 import threading
 import time
-import wave
-import imageio.v2 as imageio
 import torch
 import torch.distributed as dist
 
 from src.config import EngineConfig
-from src.device_memory import device_memory
+from src.device_memory import device_memory, release_device_memory
+from src.engine.media import PinnedOutputPool, WriteJob, copy_decoded_to_host, write_media_files
 from src.engine.protocol import (
     FIRST_SEQ,
     KIND_ABORT,
@@ -28,32 +26,39 @@ from src.engine.protocol import (
     post_recv,
     post_send,
 )
+from src.logging_utils import get_logger
 from src.model.attention_backend import verify_attention_backends
 from src.model.common import default_float_dtype
-from src.logging_utils import get_logger
 from src.model.weights import load_model_configs
-from src.parallelism.partition import PipelineSplit
+from src.parallelism.plan import PipelineSplit
 from src.parallelism.weights import load_back_half, load_front_half
-from src.profiling import finish_request, release_lane, set_role, span
+from src.profiling import (
+    begin_image_encoding,
+    end_image_encoding,
+    finish_request,
+    release_lane,
+    set_role,
+    span,
+)
+from src.telemetry import configure_worker, record_snapshot, request_scope
 
 logger = get_logger(__name__)
 
-# How long a cancelled worker waits for the other worker's abort before releasing anyway
+# How long a cancelled worker waits for the other worker's abort before releasing anyway.
 CANCEL_GRACE_SECONDS = 2.0
 # Fallback wait interval for deadline checks when control/peer/background pipes are quiet.
 IDLE_SLEEP_SECONDS = 0.05
 # Bounded wait for in-flight NCCL sends to complete during clean shutdown.
 CLEAN_SHUTDOWN_DRAIN_SECONDS = 2.0
-# How often the stall watchdog looks for movement, and the status a stalled worker exits with
+# How often the stall watchdog looks for movement, and the status a stalled worker exits with.
 STALL_CHECK_SECONDS = 5.0
 STALL_EXIT_CODE = 4
 RETIRED_REQUESTS = 4
-PINNED_POOL_LIMIT = 2
 
 
 @dataclasses.dataclass
-class WorkerConfig:
-    """Everything a worker needs, handed over at spawn time."""
+class PipelineWorkerConfig:
+    """Everything a pipeline worker needs, handed over at spawn time."""
     role: str
     rank: int
     device_index: int
@@ -64,8 +69,8 @@ class WorkerConfig:
     split: PipelineSplit
 
 
-def worker_main(connection, peer_connection, config):
-    """Entry point of a worker process"""
+def pipeline_worker_main(connection, peer_connection, config):
+    """Entry point of a pipeline worker process."""
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", max(1, (os.cpu_count() or 4) // 4))))
     try:
         worker = (
@@ -73,15 +78,13 @@ def worker_main(connection, peer_connection, config):
             if config.role == "front"
             else BackWorker(connection, peer_connection, config)
         )
-        set_role(config.role)
+        set_role(config.role, capture_owner=(config.role == "front"))
         worker.run()
     except BaseException as error:
         logger.exception(f"The {config.role} half failed")
         try:
             connection.send({"kind": "crashed", "role": config.role, "error": f"{type(error).__name__}: {error}"})
         except Exception as report_error:
-            # The engine reads this pipe, so a report that cannot be sent leaves the process
-            # log as the only record of what went wrong.
             logger.error(f"The {config.role} half could not report its failure to the engine: {report_error}")
         raise
     finally:
@@ -99,18 +102,6 @@ class _DecodeJob:
     ready_event: object = None
 
 
-@dataclasses.dataclass
-class _WriteJob:
-    """One decoded request's CPU arrays queued for muxing/writing off the decode stream."""
-    request: int
-    output_name: str
-    video_frames: object
-    audio_samples: object
-    started: float
-    video_buffer: object = None
-    audio_buffer: object = None
-
-
 class _Lane:
     """One request's slot on one GPU worker."""
     def __init__(self, index):
@@ -122,11 +113,8 @@ class _Lane:
         self.num_frames = 0
         self.abort_sent = False
         self.abort_deadline = 0.0
-        # When this lane started waiting for the other worker's next message, or 0 while it
-        # is not waiting. This is what the message timeout is measured from.
         self.wait_since = 0.0
         self.inbox = collections.deque()
-        # Posted messages whose transfers may still be reading their buffers.
         self.sends = collections.deque()
 
     def reset(self):
@@ -202,7 +190,7 @@ class _Worker:
         return False
 
     def _watch_stall(self):
-        """Fail the process when no lane or message has moved for too long"""
+        """Fail the process when no lane or message has moved for too long."""
         while self.running:
             time.sleep(STALL_CHECK_SECONDS)
             if not self.running:
@@ -244,7 +232,7 @@ class _Worker:
         logger.debug(f"The {self.role} half joined the data channel as rank {self.config.rank} on {self.device}")
 
     def _warm_up_channels(self):
-        """Exchange one tensor each way so both communicators exist before the first request"""
+        """Exchange one tensor each way so both communicators exist before the first request."""
         for group in (self.downstream, self.upstream):
             outgoing = torch.zeros(1, device=self.device)
             incoming = torch.empty(1, device=self.device)
@@ -333,7 +321,7 @@ class _Worker:
             self._main_wake.set()
 
     def _handshake(self):
-        """Announce this worker and wait for the engine to confirm the split"""
+        """Announce this worker and wait for the engine to confirm the split."""
         self._send({
             "kind": "ready",
             "role": self.role,
@@ -344,9 +332,6 @@ class _Worker:
         message = self._receive_control(self.config.engine_config.startup_timeout_seconds)
         kind = message.get("kind")
         if kind == "shutdown":
-            # The engine stops both halves before starting them when the other one failed or
-            # when the split does not fit its device. This half has nothing left to do, and
-            # exiting cleanly keeps its own log from reading as the failure.
             logger.info(f"The engine stopped the {self.role} half before it was started")
             self._clean_shutdown = True
             self.running = False
@@ -363,8 +348,11 @@ class _Worker:
     def _load(self):
         raise NotImplementedError
 
-    def _load_half(self, loader, components):
-        """Verify the attention kernels, read the model configs and load this GPU's share."""
+    def _load_half(self, loader):
+        """Verify the attention kernels, read the model configs, and load this GPU's share."""
+        configure_worker(self.role, self.device)
+        record_snapshot("init", "before_model_load", device=self.device, sync=True)
+        load_started = time.monotonic()
         verification = verify_attention_backends(self.device)
         if verification["verified"]:
             logger.info(
@@ -383,7 +371,19 @@ class _Worker:
                 self.device,
                 self.dtype,
             )
+            half.warmup_compiled_blocks()
+        release_device_memory(self.device)
         snapshot = device_memory(self.device)
+        record_snapshot(
+            "init",
+            "after_model_load",
+            device=self.device,
+            sync=True,
+            extra={
+                "load_seconds": round(time.monotonic() - load_started, 3),
+                "attention": verification,
+            },
+        )
         logger.debug(
             f"The {self.role} half holds its share of the model on {self.device}: "
             f"{snapshot.get('allocated_gb')} GB in use, {snapshot.get('free_gb')} GB free"
@@ -409,12 +409,13 @@ class _Worker:
             for lane in self._ordered_lanes():
                 if not self.running:
                     break
-                if self._advance(lane):
-                    progressed = True
-                    if self._drain_recvs():
+                with request_scope(lane.request_id or None):
+                    if self._advance(lane):
                         progressed = True
-                    self._before_lanes()
-                self._reap(lane)
+                        if self._drain_recvs():
+                            progressed = True
+                        self._before_lanes()
+                    self._reap(lane)
             if progressed or self._has_background_work():
                 self.last_progress = time.monotonic()
             if not progressed:
@@ -442,7 +443,7 @@ class _Worker:
         self._on_lane_control(message)
 
     def _cancel_lane(self, request_id, lane_index, reason):
-        """Stop a request on this worker and unblock the other one"""
+        """Stop a request on this worker and unblock the other one."""
         lane = self.lanes.get(lane_index)
         if lane is None or lane.request_id != request_id:
             return
@@ -581,6 +582,7 @@ class _Worker:
 
     def _release(self, lane, *, notify=True, close_capture=True):
         if lane.request_id:
+            end_image_encoding(lane.request_id)
             if notify:
                 self._send({
                     "kind": "released",
@@ -594,7 +596,6 @@ class _Worker:
         lane.reset()
 
     def _fail(self, lane, error):
-        """Report a request-level failure and stop talking to the other worker."""
         logger.exception(f"Request {lane.request_id} failed on the {self.role} half: {type(error).__name__}: {error}")
         if not lane.abort_sent:
             self._send_message(lane, KIND_ABORT, [], stage=0, step=0)
@@ -627,7 +628,7 @@ class _Worker:
 
 
 class FrontWorker(_Worker):
-    """Runs the first GPU's work: text encoding, the input projection and the leading blocks."""
+    """Runs the first GPU's work: text encoding, the input projection, and the leading blocks."""
     role = "front"
 
     def __init__(self, connection, peer_connection, config):
@@ -635,10 +636,7 @@ class FrontWorker(_Worker):
         self.front = None
 
     def _load(self):
-        self.front = self._load_half(
-            load_front_half,
-            ("transformer", "text_encoder", "connectors", "duration_head"),
-        )
+        self.front = self._load_half(load_front_half)
 
     def _on_lane_control(self, message):
         kind = message.get("kind")
@@ -678,6 +676,8 @@ class FrontWorker(_Worker):
 
     def _prepare(self, lane):
         lane.half = self.front.prepare(lane.request_id, lane.index, lane.settings)
+        if lane.settings.image_path:
+            begin_image_encoding(lane.request_id)
         self._send({
             "kind": "prepared",
             "role": self.role,
@@ -693,9 +693,6 @@ class FrontWorker(_Worker):
         if lane.settings.image_path:
             lane.state = "waiting_ref"
             return True
-        # The first state can only cross once the second GPU has a lane to adopt it into,
-        # and that GPU cannot build its lane until it has the frame count reported above.
-        # The engine sends a start message once the second GPU is ready.
         lane.state = "waiting_start"
         return True
 
@@ -722,7 +719,6 @@ class FrontWorker(_Worker):
             ):
                 lane.state = "transitioning"
                 return self._transition(lane)
-            # Final request step finishes on the second GPU via decode/finished control notification.
             lane.state = "waiting_latents"
             return self._wait_for_message(lane)
         with span(f"pass {plan.name} b{plan.batch}"):
@@ -772,6 +768,7 @@ class FrontWorker(_Worker):
                 return
             if lane.state == "waiting_ref" and header.kind == KIND_REF_TOKENS:
                 self.front.adopt_reference_tokens(lane.half, tensors[0])
+                end_image_encoding(lane.request_id)
                 self._send_state(lane)
                 lane.state = "running"
                 return
@@ -807,7 +804,7 @@ class FrontWorker(_Worker):
 
 
 class BackWorker(_Worker):
-    """Runs the second GPU's work: the trailing blocks, the samplers, the decoders and the files."""
+    """Runs the second GPU's work: the trailing blocks, the samplers, the decoders, and the files."""
     role = "back"
 
     def __init__(self, connection, peer_connection, config):
@@ -825,16 +822,12 @@ class BackWorker(_Worker):
         self._active_denoise_lanes = 0
         self._main_gpu_idle_event = None
         self._inflight_decodes = 0
-        self._pinned_video_pool = queue.SimpleQueue()
-        self._pinned_audio_pool = queue.SimpleQueue()
+        self._pinned_pool = PinnedOutputPool()
         self.decode_thread = None
         self.write_thread = None
 
     def _load(self):
-        self.back = self._load_half(
-            load_back_half,
-            ("transformer", "vae", "audio_vae", "vocoder", "upsampler"),
-        )
+        self.back = self._load_half(load_back_half)
 
     def _start_background(self):
         if self.device.type == "cuda":
@@ -857,12 +850,7 @@ class BackWorker(_Worker):
             self.decode_thread.join(timeout=self.config.engine_config.decode_shutdown_seconds)
         if self.write_thread is not None:
             self.write_thread.join(timeout=self.config.engine_config.decode_shutdown_seconds)
-        for pool in (self._pinned_video_pool, self._pinned_audio_pool):
-            while True:
-                try:
-                    pool.get_nowait()
-                except queue.Empty:
-                    break
+        self._pinned_pool.clear()
 
     def _has_background_work(self):
         return self._inflight_decodes > 0
@@ -877,21 +865,6 @@ class BackWorker(_Worker):
             self._inflight_decodes -= 1
             self._send(event)
             drained = True
-
-    @staticmethod
-    def _acquire_pinned(pool, numel, dtype):
-        while True:
-            try:
-                buf = pool.get_nowait()
-            except queue.Empty:
-                return torch.empty(numel, dtype=dtype, pin_memory=True)
-            if buf.dtype == dtype and buf.numel() >= numel:
-                return buf
-
-    @staticmethod
-    def _release_pinned(pool, buf):
-        if buf is not None and pool.qsize() < PINNED_POOL_LIMIT:
-            pool.put(buf)
 
     def _decode_loop(self):
         if self.device.type == "cuda":
@@ -914,64 +887,28 @@ class BackWorker(_Worker):
                     yield_event = self._main_gpu_idle_event
                     self._main_gpu_idle_event = None
                 stream = self.decode_stream
-                video_buf = None
-                audio_buf = None
+                scope = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
                 try:
-                    if stream is not None:
-                        if job.ready_event is not None:
-                            stream.wait_event(job.ready_event)
-                        if yield_event is not None:
-                            stream.wait_event(yield_event)
-                    scope = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
-                    with scope:
+                    with request_scope(job.request), scope:
+                        # Both waits belong to the decode stream: the denoise stream produced the
+                        # latents this job decodes, and the main stream may still be busy with the
+                        # next request when the yield event was recorded.
+                        if stream is not None:
+                            if job.ready_event is not None:
+                                stream.wait_event(job.ready_event)
+                            if yield_event is not None:
+                                stream.wait_event(yield_event)
                         with span("decode"):
                             video, audio = self.back.decode(job.payload)
                         job.payload = None
-                        video_uint8 = (
-                            video[0]
-                            .detach()
-                            .clamp_(-1.0, 1.0)
-                            .add_(1.0)
-                            .mul_(127.5)
-                            .to(torch.uint8)
-                            .permute(1, 2, 3, 0)
-                            .contiguous()
+                        video_frames, audio_samples, video_buf, audio_buf = copy_decoded_to_host(
+                            video,
+                            audio,
+                            stream,
+                            self._pinned_pool,
                         )
-                        del video
-                        audio_int16 = (
-                            audio[0]
-                            .detach()
-                            .float()
-                            .clamp_(-1.0, 1.0)
-                            .mul_(32767.0)
-                            .to(torch.int16)
-                            .contiguous()
-                        )
-                        del audio
-                        if stream is not None:
-                            video_buf = self._acquire_pinned(
-                                self._pinned_video_pool, video_uint8.numel(), torch.uint8
-                            )
-                            audio_buf = self._acquire_pinned(
-                                self._pinned_audio_pool, audio_int16.numel(), torch.int16
-                            )
-                            video_host = video_buf[: video_uint8.numel()].view(video_uint8.shape)
-                            audio_host = audio_buf[: audio_int16.numel()].view(audio_int16.shape)
-                            video_host.copy_(video_uint8, non_blocking=True)
-                            audio_host.copy_(audio_int16, non_blocking=True)
-                            copy_done = torch.cuda.Event()
-                            copy_done.record(stream)
-                            del video_uint8, audio_int16
-                            copy_done.synchronize()
-                            video_frames = video_host.numpy()
-                            audio_samples = audio_host.numpy()
-                        else:
-                            video_frames = video_uint8.cpu().numpy()
-                            audio_samples = audio_int16.cpu().numpy()
-                            del video_uint8, audio_int16
+                        del video, audio
                 except BaseException as error:
-                    self._release_pinned(self._pinned_video_pool, video_buf)
-                    self._release_pinned(self._pinned_audio_pool, audio_buf)
                     logger.exception(f"Request {job.request} failed while decoding")
                     self.completed_jobs.put({
                         "kind": "decode_failed",
@@ -981,7 +918,7 @@ class BackWorker(_Worker):
                     })
                     self._main_wake.set()
                 else:
-                    self.write_queue.put(_WriteJob(
+                    self.write_queue.put(WriteJob(
                         request=job.request,
                         output_name=job.output_name,
                         video_frames=video_frames,
@@ -1006,8 +943,16 @@ class BackWorker(_Worker):
             if job is None:
                 return
             try:
-                with span("write"):
-                    files = self._write(job.request, job.output_name, job.video_frames, job.audio_samples)
+                with request_scope(job.request), span("write"):
+                    files = write_media_files(
+                        self.config.results_dir,
+                        job.request,
+                        job.output_name,
+                        job.video_frames,
+                        job.audio_samples,
+                        self.config.engine_config.frame_rate,
+                        self.back.vocoder.config.output_sampling_rate,
+                    )
             except BaseException as error:
                 logger.exception(f"Request {job.request} failed while writing output files")
                 self.completed_jobs.put({
@@ -1030,15 +975,13 @@ class BackWorker(_Worker):
             finally:
                 job.video_frames = None
                 job.audio_samples = None
-                self._release_pinned(self._pinned_video_pool, job.video_buffer)
-                self._release_pinned(self._pinned_audio_pool, job.audio_buffer)
+                self._pinned_pool.release_video(job.video_buffer)
+                self._pinned_pool.release_audio(job.audio_buffer)
 
     def _on_lane_control(self, message):
         kind = message.get("kind")
         lane = self.lanes[message["lane"]]
         if kind == "admit":
-            # The frame count comes from the first GPU, which is the side that predicts a
-            # duration when the request does not name one.
             self._admit_lane(lane, message, "waiting_frames")
         elif kind == "frames":
             if lane.request_id != message["request_id"]:
@@ -1253,55 +1196,3 @@ class BackWorker(_Worker):
             )
         except Exception as error:
             self._fail(lane, error)
-
-    def _write(self, request_id, output_name, video_frames, audio_samples):
-        results_dir = Path(self.config.results_dir)
-        video_path = results_dir / output_name
-        audio_path = video_path.with_suffix(".wav")
-        temporary_video_path = video_path.with_name(f".{video_path.stem}.partial{video_path.suffix}")
-        temporary_audio_path = audio_path.with_name(f".{audio_path.stem}.partial{audio_path.suffix}")
-        results_dir.mkdir(parents=True, exist_ok=True)
-        if video_path.exists() or audio_path.exists():
-            raise FileExistsError(f"Request {request_id} output already exists in {results_dir}.")
-        frames = int(video_frames.shape[0])
-        duration_seconds = frames / self.config.engine_config.frame_rate
-        video_published = False
-        audio_published = False
-        try:
-            self._save_video(video_frames, temporary_video_path)
-            self._save_audio(audio_samples, temporary_audio_path)
-            temporary_video_path.replace(video_path)
-            video_published = True
-            temporary_audio_path.replace(audio_path)
-            audio_published = True
-        except Exception:
-            temporary_video_path.unlink(missing_ok=True)
-            temporary_audio_path.unlink(missing_ok=True)
-            if video_published:
-                video_path.unlink(missing_ok=True)
-            if audio_published:
-                audio_path.unlink(missing_ok=True)
-            raise
-        logger.debug(
-            f"Request {request_id} wrote {video_path.name} with {frames} frames "
-            f"({duration_seconds:.2f}s) and {audio_path.name}"
-        )
-        return {
-            "video": str(video_path),
-            "audio": str(audio_path),
-            "frames": frames,
-            "duration_seconds": duration_seconds,
-        }
-
-    def _save_video(self, frames, path):
-        with imageio.get_writer(str(path), fps=self.config.engine_config.frame_rate) as writer:
-            for frame in frames:
-                writer.append_data(frame)
-
-    def _save_audio(self, samples, path):
-        sample_rate = self.back.vocoder.config.output_sampling_rate
-        with wave.open(str(path), "wb") as wav_file:
-            wav_file.setnchannels(samples.shape[0])
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(sample_rate)
-            wav_file.writeframes(samples.T.tobytes())

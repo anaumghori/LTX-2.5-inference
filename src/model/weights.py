@@ -4,6 +4,7 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from safetensors.torch import load_file
+import torch
 
 from src.config import (
     AudioVAEConfig,
@@ -140,6 +141,50 @@ def strict_load(module, state, name):
     logger.debug(f"Weights loaded for {name}: {len(state)} tensors")
 
 
+def load_safetensors_streaming(module, folder, name, *, keys=None, skip_prefixes=()):
+    """Stream safetensors shards directly into an already-allocated module without a full CPU dict."""
+    folder = Path(folder)
+    files = sorted(folder.glob("*.safetensors"))
+    if not files:
+        raise ValueError(f"No .safetensors files found in {folder}")
+    target_map = module.state_dict()
+    loaded = set()
+    unexpected = []
+    skipped = 0
+    for file in files:
+        logger.debug(f"Streaming weights file {file} ({file.stat().st_size / 1e9:.2f} GB)")
+        with safe_open(str(file), framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                if any(key.startswith(prefix) for prefix in skip_prefixes) or (
+                    keys is not None and key not in keys
+                ):
+                    skipped += 1
+                    continue
+                if key not in target_map:
+                    unexpected.append(key)
+                    continue
+                tensor = handle.get_tensor(key)
+                target = target_map[key]
+                if tuple(tensor.shape) != tuple(target.shape):
+                    raise ValueError(
+                        f"Weight shape mismatch for {name}.{key}: checkpoint has {tuple(tensor.shape)}, "
+                        f"model expects {tuple(target.shape)}."
+                    )
+                with torch.no_grad():
+                    target.copy_(tensor)
+                loaded.add(key)
+                del tensor
+    missing = sorted(set(target_map) - loaded)
+    if missing or unexpected:
+        logger.error(f"Weight load mismatch for {name}: missing={len(missing)} unexpected={len(unexpected)}")
+        for key in missing[:20]:
+            logger.error(f"  missing: {key}")
+        for key in unexpected[:20]:
+            logger.error(f"  unexpected: {key}")
+        raise ValueError(f"Weight mapping failed for {name}: missing={len(missing)} unexpected={len(unexpected)}")
+    logger.debug(f"Weights loaded for {name}: {len(loaded)} tensors ({skipped} skipped)")
+
+
 def resolve_subfolder(checkpoint_dir, candidates):
     """Find the first existing checkpoint subfolder from a list of candidates.
 
@@ -220,16 +265,13 @@ def load_model_configs(engine_config=None, checkpoint_dir=None):
     return model_config, checkpoint_dir
 
 
-def load_stage2_adapters(checkpoint_dir, engine_config):
-    """Parse the stage-2 LoRA file into its transformer and connector halves."""
-    if not engine_config.generation.higher_resolution:
-        logger.debug("higher_resolution is disabled, skipping stage-2 LoRA weights")
-        return None, None
+def load_stage2_adapters(checkpoint_dir, engine_config=None):
+    """Parse the stage-2 LoRA file into its transformer and connector halves unconditionally."""
     lora_files = sorted(Path(checkpoint_dir).glob("*lora*.safetensors"))
     if not lora_files:
-        raise ValueError("higher_resolution is enabled but no LoRA weight file exists at the checkpoint root.")
+        raise ValueError("No stage-2 LoRA weight file exists at the checkpoint root.")
     if len(lora_files) > 1:
-        raise ValueError(f"higher_resolution needs one stage-2 LoRA file but found several: {lora_files}")
+        raise ValueError(f"Expected one stage-2 LoRA file but found several: {lora_files}")
     logger.debug(f"Loading stage-2 LoRA file {lora_files[0]}")
     return parse_lora_state_dict(load_file(str(lora_files[0]), device="cpu"))
 

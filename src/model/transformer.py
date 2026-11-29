@@ -23,14 +23,10 @@ def apply_split_rotary_emb(x, freqs):
     last = x.shape[-1]
     if last % 2 != 0:
         raise ValueError(f"Expected x.shape[-1] to be even for split rotary, got {last}.")
-    # Both halves come from one single-precision copy of the input, and the result is
-    # written once in the input precision instead of being rebuilt by concatenation.
     first_x, second_x = x.float().chunk(2, dim=-1)
-    out = torch.empty_like(x)
-    first_out, second_out = out.chunk(2, dim=-1)
-    first_out.copy_(torch.addcmul(first_x.mul(cos), second_x, sin, value=-1.0))
-    second_out.copy_(torch.addcmul(second_x.mul(cos), first_x, sin))
-    return out
+    first_out = torch.addcmul(first_x.mul(cos), second_x, sin, value=-1.0).to(x.dtype)
+    second_out = torch.addcmul(second_x.mul(cos), first_x, sin).to(x.dtype)
+    return torch.cat((first_out, second_out), dim=-1)
 
 torch._dynamo.config.recompile_limit = 64
 torch._dynamo.config.accumulated_recompile_limit = 1024
@@ -223,16 +219,21 @@ class LTX2Attention(nn.Module):
         hidden_states = attention(
             query, key, value_reshaped, attention_mask, role=self.layer_role
         )
-        hidden_states = hidden_states.transpose(1, 2).flatten(2, 3).to(query.dtype)
         if perturbation_mask is not None:
             # Partial perturbation blends each token between its values and the full
             # attention result, so guidance can weaken attention instead of removing it.
-            value_flat = value_reshaped.transpose(1, 2).flatten(2, 3)
-            hidden_states = torch.lerp(value_flat, hidden_states, perturbation_mask)
-        if self.to_gate_logits is not None:
-            hidden_states = hidden_states.unflatten(2, (self.heads, -1))
+            hidden_states = hidden_states.transpose(1, 2).flatten(2, 3).to(query.dtype)
+            hidden_states = torch.lerp(value, hidden_states, perturbation_mask)
+            if self.to_gate_logits is not None:
+                gates = 2.0 * torch.sigmoid(gate_logits)
+                hidden_states = (hidden_states.unflatten(2, (self.heads, -1)) * gates.unsqueeze(-1)).flatten(2, 3)
+        elif self.to_gate_logits is not None:
+            # Keep the (B, N, H, D) transpose as a view so gating writes directly into the
+            # contiguous output layout instead of copying once for flatten and again for gating.
             gates = 2.0 * torch.sigmoid(gate_logits)
-            hidden_states = (hidden_states * gates.unsqueeze(-1)).flatten(2, 3)
+            hidden_states = (hidden_states.transpose(1, 2).to(query.dtype) * gates.unsqueeze(-1)).flatten(2, 3)
+        else:
+            hidden_states = hidden_states.transpose(1, 2).flatten(2, 3).to(query.dtype)
         return self.to_out[0](hidden_states)  # to_out[1] is a zero-probability dropout
 
 
@@ -1002,7 +1003,9 @@ class VideoTransformer(nn.Module):
         """Run the blocks this side owns as per-stage compiled graphs, or leave them eager"""
         def wrap(index):
             if enabled and index in self.block_range:
-                return torch.compile(self.transformer_blocks[index], fullgraph=False, options=COMPILE_OPTIONS)
+                return torch.compile(
+                    self.transformer_blocks[index], fullgraph=False, dynamic=True, options=COMPILE_OPTIONS
+                )
             return self.transformer_blocks[index]
 
         self.compiled_stage1_blocks = [wrap(index) for index in range(self.config.num_layers)]

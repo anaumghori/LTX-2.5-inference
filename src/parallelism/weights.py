@@ -23,7 +23,7 @@ from src.telemetry import record_snapshot, trace_span
 logger = get_logger(__name__)
 
 
-def _convert_to_fp8(transformer, device, layers):
+def _convert_to_fp8(transformer, device, layers, stage2_lora_strength=None):
     """Swap selected bf16 linears for fp8 ones in place before anything runs."""
     if not layers:
         logger.info("Transformer linears run in bf16 (fp8 is off)")
@@ -36,16 +36,21 @@ def _convert_to_fp8(transformer, device, layers):
         )
     loaded = device_memory(device)
     torch.cuda.reset_peak_memory_stats(device)
-    report = apply_fp8(transformer, layers)
+    report = apply_fp8(transformer, layers, stage2_lora_strength=stage2_lora_strength)
     conversion_peak = torch.cuda.max_memory_allocated(device) / BYTES_PER_GB
     retained = release_device_memory(device)
+    premerged_note = (
+        f" ({report['premerged_lora']} with pre-merged stage-2 LoRA)"
+        if report["premerged_lora"] > 0
+        else ""
+    )
     logger.info(
-        f"FP8 is on for blocks {report['blocks']}: converted {report['converted']} layers "
-        f"({report['weight_gb_before']} GB -> {report['weight_gb_after']} GB of weights), "
-        f"left {report['kept']} in bf16. This module loaded at {loaded['peak_allocated_gb']:.2f} GB "
-        f"and the conversion peaked at {conversion_peak:.2f} GB, leaving "
-        f"{retained['allocated_gb']:.2f} GB in use and {retained['free_gb']:.2f} GB free on "
-        f"{device}"
+        f"FP8 is on for blocks {report['blocks']}: converted {report['converted']} layers"
+        f"{premerged_note} ({report['weight_gb_before']} GB -> {report['weight_gb_after']} GB "
+        f"of weights), left {report['kept']} in bf16. This module loaded at "
+        f"{loaded['peak_allocated_gb']:.2f} GB and the conversion peaked at "
+        f"{conversion_peak:.2f} GB, leaving {retained['allocated_gb']:.2f} GB in use and "
+        f"{retained['free_gb']:.2f} GB free on {device}"
     )
 
 
@@ -210,7 +215,12 @@ def load_front_half(model_config, checkpoint_dir, engine_config, split, device, 
         meta["residency"] = "gpu_resident"
     if engine_config.fp8_layers:
         with trace_span("component_load", "front_fp8_conversion", device=device, sync=True, reset_peak=True):
-            _convert_to_fp8(transformer, device, engine_config.fp8_layers)
+            _convert_to_fp8(
+                transformer,
+                device,
+                engine_config.fp8_layers,
+                stage2_lora_strength=engine_config.generation.stage2_lora_strength,
+            )
     else:
         _convert_to_fp8(transformer, device, engine_config.fp8_layers)
     return FrontHalf(
@@ -269,7 +279,12 @@ def load_back_half(model_config, checkpoint_dir, engine_config, split, device, d
         meta["residency"] = "gpu_resident"
     if engine_config.fp8_layers:
         with trace_span("component_load", "back_fp8_conversion", device=device, sync=True, reset_peak=True):
-            _convert_to_fp8(transformer, device, engine_config.fp8_layers)
+            _convert_to_fp8(
+                transformer,
+                device,
+                engine_config.fp8_layers,
+                stage2_lora_strength=engine_config.generation.stage2_lora_strength,
+            )
     else:
         _convert_to_fp8(transformer, device, engine_config.fp8_layers)
     return BackHalf(
@@ -338,7 +353,12 @@ def load_data_replica(model_config, checkpoint_dir, engine_config, plan, device,
         meta["residency"] = "gpu_resident"
     if engine_config.fp8_layers:
         with trace_span("component_load", "fp8_conversion", device=device, sync=True, reset_peak=True):
-            _convert_to_fp8(transformer, device, engine_config.fp8_layers)
+            _convert_to_fp8(
+                transformer,
+                device,
+                engine_config.fp8_layers,
+                stage2_lora_strength=engine_config.generation.stage2_lora_strength,
+            )
     else:
         _convert_to_fp8(transformer, device, engine_config.fp8_layers)
     with trace_span("component_load", "tokenizer", device=device, sync=False) as meta:

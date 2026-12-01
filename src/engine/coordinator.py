@@ -1170,7 +1170,6 @@ class DataCoordinator(_BaseCoordinator):
                 candidate = self._slots[(self._next_replica + offset) % n]
                 if candidate.healthy and not candidate.busy:
                     slot = candidate
-                    self._next_replica = (candidate.index + 1) % n
                     break
             if slot is None:
                 return
@@ -1181,6 +1180,7 @@ class DataCoordinator(_BaseCoordinator):
                 self._submission_cond.notify()
             if future.cancelled():
                 continue
+            self._next_replica = (slot.index + 1) % n
             request_id = self._next_request_id
             self._next_request_id += 1
             dispatched_at = time.monotonic()

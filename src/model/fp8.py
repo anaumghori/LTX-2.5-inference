@@ -1,9 +1,10 @@
 import dataclasses
+import math
 import torch
 import torch.nn as nn
 
 from src.device_memory import require_device_capacity
-from src.model.lora import LoRAAugmentedLinear, resolve_parent
+from src.model.lora import LoRAAugmentedLinear, current_lora_strength, resolve_parent
 
 
 FP8_DTYPE = torch.float8_e4m3fn
@@ -71,20 +72,34 @@ def padded_rows(rows):
 
 class Fp8Linear(nn.Module):
     """A bf16 linear replaced by one fp8 multiply, with its scales fixed at load."""
-    def __init__(self, base):
+    def __init__(self, base, stage2_weight=None, stage2_strength=None):
         super().__init__()
         self.in_features = base.in_features
         self.out_features = base.out_features
         weight, scale = quantize_weight(base.weight)
         self.register_buffer("weight_fp8", weight, persistent=False)
         self.register_buffer("weight_scale", scale, persistent=False)
+        if stage2_weight is not None:
+            if stage2_strength is None or not math.isfinite(float(stage2_strength)) or float(stage2_strength) <= 0.0:
+                raise ValueError(
+                    f"Pre-merged stage-2 FP8 weight requires a positive finite stage2_strength, got {stage2_strength!r}."
+                )
+            self.stage2_strength = float(stage2_strength)
+            s2_weight, s2_scale = quantize_weight(stage2_weight)
+            self.register_buffer("stage2_weight_fp8", s2_weight, persistent=False)
+            self.register_buffer("stage2_weight_scale", s2_scale, persistent=False)
+        else:
+            self.stage2_strength = None
+            self.register_buffer("stage2_weight_fp8", None, persistent=False)
+            self.register_buffer("stage2_weight_scale", None, persistent=False)
         if base.bias is None:
             self.register_parameter("bias", None)
         else:
             self.bias = nn.Parameter(base.bias.detach().to(torch.bfloat16).clone())
 
     def extra_repr(self):
-        return f"in_features={self.in_features}, out_features={self.out_features}"
+        base = f"in_features={self.in_features}, out_features={self.out_features}"
+        return base if self.stage2_strength is None else f"{base}, stage2_strength={self.stage2_strength}"
 
     def forward(self, values):
         """Quantise the input, multiply on the fp8 tensor cores, add the bias, return bf16"""
@@ -94,6 +109,20 @@ class Fp8Linear(nn.Module):
         if shape[-1] != self.in_features:
             raise RuntimeError(
                 f"Fp8Linear expects a last dimension of {self.in_features}, got {tuple(shape)}."
+            )
+        strength = current_lora_strength()
+        if strength == 0.0:
+            weight_fp8 = self.weight_fp8
+            weight_scale = self.weight_scale
+        elif self.stage2_weight_fp8 is not None and strength == self.stage2_strength:
+            weight_fp8 = self.stage2_weight_fp8
+            weight_scale = self.stage2_weight_scale
+        else:
+            supported = (
+                f"0.0 and {self.stage2_strength}" if self.stage2_strength is not None else "0.0"
+            )
+            raise RuntimeError(
+                f"Fp8Linear received unsupported LoRA strength {strength}; supported strengths are {supported}."
             )
         rows = values.numel() // self.in_features
         flat = values.reshape(rows, self.in_features)
@@ -113,9 +142,9 @@ class Fp8Linear(nn.Module):
             )
         output = torch._scaled_mm(
             quantized,
-            self.weight_fp8.t(),
+            weight_fp8.t(),
             scale_a=scale,
-            scale_b=self.weight_scale,
+            scale_b=weight_scale,
             out_dtype=torch.bfloat16,
             use_fast_accum=False,
         )
@@ -140,6 +169,7 @@ class _PlannedLayer:
     path: str
     wrapped: bool
     weight_bytes: int
+    lora_bytes: int
     in_features: int
     out_features: int
 
@@ -155,7 +185,8 @@ def _conversion_headroom(planned):
             + entry.out_features * entry.in_features
             + ROW_QUANTUM * entry.out_features * 2
         )
-        headroom = max(headroom, entry.weight_bytes // 2 + probe + scratch)
+        layer_temp = entry.weight_bytes * 2 if entry.wrapped else entry.weight_bytes // 2
+        headroom = max(headroom, layer_temp + probe + scratch)
     return headroom
 
 
@@ -167,6 +198,9 @@ def linear_plan(root):
     plan = []
     for path, module in root.named_modules():
         if not path:
+            continue
+        if isinstance(module, Fp8Linear):
+            plan.append((path, False))
             continue
         if isinstance(module, LoRAAugmentedLinear):
             plan.append((path, True))
@@ -181,7 +215,7 @@ def linear_plan(root):
     return plan
 
 
-def apply_fp8(transformer, layers):
+def apply_fp8(transformer, layers, stage2_lora_strength=None):
     """Convert this half's selected layers in place and report what the conversion cost"""
     selected_blocks = list(transformer.block_range)
     if not selected_blocks:
@@ -212,11 +246,18 @@ def apply_fp8(transformer, layers):
                 f"{ROW_QUANTUM}; torch._scaled_mm cannot multiply it, and leaving it in bf16 "
                 f"would silently mix two precisions in one block."
             )
+        lora_bytes = (
+            module.lora_A.numel() * module.lora_A.element_size()
+            + module.lora_B.numel() * module.lora_B.element_size()
+            if wrapped
+            else 0
+        )
         planned.append(
             _PlannedLayer(
                 path,
                 wrapped,
                 base.weight.numel() * base.weight.element_size(),
+                lora_bytes,
                 base.in_features,
                 base.out_features,
             )
@@ -228,6 +269,16 @@ def apply_fp8(transformer, layers):
             f"[{selected_blocks[0]}, {selected_blocks[-1] + 1}); the layers the engine's fp8 "
             f"setting selects do not match this model."
         )
+    if any(entry.wrapped for entry in planned):
+        if (
+            stage2_lora_strength is None
+            or not math.isfinite(float(stage2_lora_strength))
+            or float(stage2_lora_strength) <= 0.0
+        ):
+            raise ValueError(
+                f"Pre-merging stage-2 LoRA into FP8 weights requires a positive finite "
+                f"stage2_lora_strength, got {stage2_lora_strength!r}."
+            )
     device = next(transformer.parameters()).device
     require_device_capacity(
         device,
@@ -241,33 +292,49 @@ def apply_fp8(transformer, layers):
 
     bytes_before = 0
     bytes_after = 0
-    for entry in planned:
-        works, reason = scaled_mm_supports(
-            ROW_QUANTUM, entry.in_features, entry.out_features, device
-        )
-        if not works:
-            raise RuntimeError(
-                f"torch._scaled_mm cannot multiply {entry.in_features}x{entry.out_features} on "
-                f"{device}, which {entry.path} needs: {reason}"
+    premerged_lora = 0
+    with torch.no_grad():
+        for entry in planned:
+            works, reason = scaled_mm_supports(
+                ROW_QUANTUM, entry.in_features, entry.out_features, device
             )
-        module = transformer.get_submodule(entry.path)
-        base = module.base if entry.wrapped else module
-        layer = Fp8Linear(base)
-        if entry.wrapped:
-            module.base = layer
-        else:
+            if not works:
+                raise RuntimeError(
+                    f"torch._scaled_mm cannot multiply {entry.in_features}x{entry.out_features} on "
+                    f"{device}, which {entry.path} needs: {reason}"
+                )
+            module = transformer.get_submodule(entry.path)
+            base = module.base if entry.wrapped else module
+            if entry.wrapped:
+                merged = torch.addmm(
+                    base.weight.detach(),
+                    module.lora_B.detach(),
+                    module.lora_A.detach(),
+                    alpha=float(stage2_lora_strength) * module.lora_scale,
+                )
+                layer = Fp8Linear(base, stage2_weight=merged, stage2_strength=stage2_lora_strength)
+                del merged
+                premerged_lora += 1
+            else:
+                layer = Fp8Linear(base)
             holder, attribute = resolve_parent(transformer, entry.path)
             setattr(holder, attribute, layer)
-        bytes_before += entry.weight_bytes
-        bytes_after += (
-            layer.weight_fp8.numel() * layer.weight_fp8.element_size()
-            + layer.weight_scale.numel() * 4
-        )
-        del base, module, layer
+            bytes_before += entry.weight_bytes + entry.lora_bytes
+            bytes_after += (
+                layer.weight_fp8.numel() * layer.weight_fp8.element_size()
+                + layer.weight_scale.numel() * 4
+            )
+            if layer.stage2_weight_fp8 is not None:
+                bytes_after += (
+                    layer.stage2_weight_fp8.numel() * layer.stage2_weight_fp8.element_size()
+                    + layer.stage2_weight_scale.numel() * 4
+                )
+            del base, module, layer
 
     return {
         "blocks": [selected_blocks[0], selected_blocks[-1] + 1],
         "converted": len(planned),
+        "premerged_lora": premerged_lora,
         "kept": kept,
         "weight_gb_before": round(bytes_before / 1024**3, 4),
         "weight_gb_after": round(bytes_after / 1024**3, 4),

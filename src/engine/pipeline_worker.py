@@ -371,7 +371,7 @@ class _Worker:
                 self.device,
                 self.dtype,
             )
-            half.warmup_compiled_blocks()
+        half.warmup_compiled_blocks()
         release_device_memory(self.device)
         snapshot = device_memory(self.device)
         record_snapshot(

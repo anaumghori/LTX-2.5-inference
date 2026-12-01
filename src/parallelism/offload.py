@@ -178,6 +178,41 @@ class _TensorBinding:
     storage_offset: int
 
 
+def _materialize_binding_targets(module, manifest):
+    """Replace a shell module's parameters and buffers with empty CPU tensors of the manifest dtype"""
+    dtypes = {}
+    for kind, target_name, dtype, *_ in manifest["empty_bindings"]:
+        dtypes[(kind, target_name)] = dtype
+    for slab in manifest["slabs"]:
+        for kind, target_name, dtype, *_ in slab["bindings"]:
+            dtypes[(kind, target_name)] = dtype
+
+    def dtype_for(kind, full_name):
+        dtype = dtypes.get((kind, full_name))
+        if dtype is None:
+            raise ValueError(
+                f"The shared slab manifest has no {kind} named {full_name!r}, so its dtype is unknown."
+            )
+        return dtype
+
+    for prefix, submodule in module.named_modules():
+        for attribute, target in list(submodule._parameters.items()):
+            if target is None:
+                continue
+            full_name = f"{prefix}.{attribute}" if prefix else attribute
+            submodule._parameters[attribute] = torch.nn.Parameter(
+                torch.empty(0, dtype=dtype_for("param", full_name), device="cpu"),
+                requires_grad=target.requires_grad,
+            )
+        for attribute, target in list(submodule._buffers.items()):
+            if target is None:
+                continue
+            full_name = f"{prefix}.{attribute}" if prefix else attribute
+            submodule._buffers[attribute] = torch.empty(
+                0, dtype=dtype_for("buffer", full_name), device="cpu"
+            )
+
+
 @dataclasses.dataclass
 class _StorageGroup:
     master: torch.Tensor
@@ -222,6 +257,7 @@ class PinnedModuleStager:
     @classmethod
     def from_shared_slabs(cls, module, manifest, dup_fds, device, name):
         """Bind a meta/empty CPU module directly onto shared OS memory slabs."""
+        _materialize_binding_targets(module, manifest)
         param_map = dict(module.named_parameters(recurse=True, remove_duplicate=False))
         buffer_map = dict(module.named_buffers(recurse=True, remove_duplicate=False))
 

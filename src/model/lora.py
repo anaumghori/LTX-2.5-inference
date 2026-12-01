@@ -46,6 +46,10 @@ def lora_strength(value):
         _strength = previous
 
 
+def current_lora_strength():
+    return _strength
+
+
 def map_lora_target(key):
     """Translate a LoRA weight name from checkpoint naming to this codebase's naming"""
     # Strip training-wrapper prefixes added by different saving paths, since they do

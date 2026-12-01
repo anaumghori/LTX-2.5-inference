@@ -43,6 +43,7 @@ STALL_EXIT_CODE = 4
 
 
 class _RequestCancelled(Exception):
+    """Raised inside the worker between steps when the engine cancels the in-flight request."""
 
 
 @dataclasses.dataclass
@@ -172,7 +173,7 @@ class DataWorker:
                 self.dtype,
                 shared_text_encoder=shared_text_encoder,
             )
-            self.replica.warmup_compiled_blocks()
+        self.replica.warmup_compiled_blocks()
         release_device_memory(self.device)
         snapshot = device_memory(self.device)
         logger.debug(

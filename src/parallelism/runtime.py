@@ -132,7 +132,7 @@ class ExecutionRuntime:
         )
         lo = self.transformer.block_range.start
         hi = self.transformer.block_range.stop
-        num_frames = 25
+        num_frames = 33
         base_video_grid = self.geometry.video_grid_for(num_frames, settings.height, settings.width)
         audio_grid = self.geometry.audio_grid(num_frames)
         prompt_tokens = settings.max_sequence_length

@@ -17,6 +17,8 @@ class _PassState:
         self.residual_video = None
         self.residual_audio = None
         self.residual_step_index = -1
+        self.deriv_video = None
+        self.deriv_audio = None
 
 
 class ResidualCache:
@@ -56,10 +58,6 @@ class ResidualCache:
         self._drift_spent = 0.0
         self._exhausted = False
         self._min_difference = None
-
-    @property
-    def exhausted(self):
-        return self._exhausted
 
     def needs_probe(self, pass_name):
         return (
@@ -167,24 +165,39 @@ class ResidualCache:
         return reuse
 
     def replay(self, pass_name):
-        """Return this half's stored residual part for one pass."""
+        """Return this half's predicted residual part for one pass using 1st-order Taylor forecasting."""
         self._require_pass(pass_name)
         state = self._passes.get(pass_name)
         if state is None or state.residual_video is None:
             raise RuntimeError(f"Pass {pass_name!r} was asked to reuse its blocks but has no computed residual yet.")
         self._reused_passes += 1
+        age = self._step_index - state.residual_step_index
         logger.debug(
             f"Cache step {self._step_index}: pass {pass_name!r} replays its half of the residual computed at "
-            f"step {state.residual_step_index}, {self._step_index - state.residual_step_index} step(s) old"
+            f"step {state.residual_step_index}, {age} step(s) old"
         )
+        if state.deriv_video is not None and age > 0:
+            return (
+                state.residual_video + age * state.deriv_video,
+                state.residual_audio + age * state.deriv_audio,
+            )
         return state.residual_video, state.residual_audio
 
     def record(self, pass_name, step_index, residual_video, residual_audio):
-        """Record this half's residual part for the blocks between the region boundaries."""
+        """Record this half's residual part and finite-difference slope for the cached region."""
         self._require_pass(pass_name)
         state = self._passes.setdefault(pass_name, _PassState())
-        state.residual_video = residual_video.detach()
-        state.residual_audio = residual_audio.detach()
+        cur_video = residual_video.detach()
+        cur_audio = residual_audio.detach()
+        if state.residual_video is not None and step_index > state.residual_step_index:
+            dt = float(step_index - state.residual_step_index)
+            state.deriv_video = ((cur_video.float() - state.residual_video.float()) / dt).to(cur_video.dtype)
+            state.deriv_audio = ((cur_audio.float() - state.residual_audio.float()) / dt).to(cur_audio.dtype)
+        else:
+            state.deriv_video = None
+            state.deriv_audio = None
+        state.residual_video = cur_video
+        state.residual_audio = cur_audio
         state.residual_step_index = step_index
         self._computed_passes += 1
 

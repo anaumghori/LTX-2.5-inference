@@ -39,6 +39,7 @@ class ReplicaState(ExecutionState):
     ref_tokens: Optional[torch.Tensor]
     refined_ref_tokens: Optional[torch.Tensor]
     text_guidance: bool = False
+    cached_guidance_deltas: dict = dataclasses.field(default_factory=dict)
 
 
 class DataReplica(ExecutionRuntime):
@@ -129,7 +130,7 @@ class DataReplica(ExecutionRuntime):
         )
         ref_tokens = None
         refined_ref_tokens = None
-        ref_mask = None
+        ref_token_mask = None
         if settings.image_path:
             ref_tokens, refined_ref_tokens = self.encode_reference_tokens(
                 self.vae,
@@ -143,8 +144,7 @@ class DataReplica(ExecutionRuntime):
                 settings.image_strength * ref_tokens.unsqueeze(0)
                 + (1 - settings.image_strength) * latents[:, :tokens_per_frame]
             )
-            ref_mask = torch.zeros((1, video_grid.tokens), device=device, dtype=torch.float32)
-            ref_mask[:, :tokens_per_frame] = settings.image_strength
+            ref_token_mask = self._ref_token_mask(video_grid)
         scheduler, audio_scheduler, timesteps = stage_one_schedulers(
             self.model_config.scheduler, settings, device
         )
@@ -187,7 +187,7 @@ class DataReplica(ExecutionRuntime):
             cache=cache,
             rotary_emb=self._rotary(video_grid, audio_grid),
             keyframes_mask=self._keyframes_mask(video_grid),
-            ref_mask=ref_mask,
+            ref_token_mask=ref_token_mask,
             ref_tokens=ref_tokens,
             refined_ref_tokens=refined_ref_tokens,
             video_grid=video_grid,
@@ -216,7 +216,12 @@ class DataReplica(ExecutionRuntime):
                     lo=plan.start_block,
                     hi=self.plan.block_count,
                 )
-                video, audio = self.transformer.finalize(hidden_states, audio_hidden_states, conditioning)
+                video, audio = self.transformer.finalize(
+                hidden_states,
+                audio_hidden_states,
+                conditioning,
+                ref_token_mask=state.ref_token_mask,
+            )
             return False, video, audio, conditioning
 
         if plan.name == "cfg":
@@ -231,11 +236,9 @@ class DataReplica(ExecutionRuntime):
         timestep = state.timesteps[state.step_index].expand(batch)
         latent_model_input = torch.cat([state.latents] * batch).to(self.dtype)
         audio_model_input = torch.cat([state.audio_latents] * batch).to(self.dtype)
-        if state.ref_mask is not None:
-            step_ref_mask = state.ref_mask.repeat((batch,) + (1,) * (state.ref_mask.ndim - 1))
-            video_timestep = timestep.unsqueeze(-1) * (1 - step_ref_mask)
-        else:
-            video_timestep = timestep
+        video_timestep = self._video_timestep(
+            timestep, state.stage_settings.image_strength, state.ref_token_mask is not None
+        )
         with lora_strength(self._adapter_strength(state)), stage_backends(self._backend_stage(state)):
             hidden_states, audio_hidden_states, conditioning = self.transformer.run_input(
                 latent_model_input,
@@ -264,7 +267,12 @@ class DataReplica(ExecutionRuntime):
                 capture_block=self.plan.stg_start if plan.captures else None,
                 captured_states=captured,
             )
-            video, audio = self.transformer.finalize(hidden_states, audio_hidden_states, conditioning)
+            video, audio = self.transformer.finalize(
+                hidden_states,
+                audio_hidden_states,
+                conditioning,
+                ref_token_mask=state.ref_token_mask,
+            )
         return bool(reuse), video, audio, conditioning
 
     @torch.no_grad()
@@ -280,7 +288,7 @@ class DataReplica(ExecutionRuntime):
             )
         state.step_reuse = reuse if cfg_plan.cached else False
         predictions[cfg_plan.name] = (video, audio)
-        stg_plan = stg_pass_after_decision(state.passes, self.plan, state.step_reuse)
+        stg_plan = stg_pass_after_decision(state.passes, state.step_reuse)
         if stg_plan is not None:
             label = (
                 f"pass {stg_plan.name} local b{stg_plan.batch}"
@@ -293,7 +301,7 @@ class DataReplica(ExecutionRuntime):
                 )
             predictions[stg_plan.name] = (stg_video, stg_audio)
         for plan in state.passes[1:]:
-            if plan.name == "stg":
+            if plan.name == "stg" or (state.step_reuse and plan.name == "modality"):
                 continue
             with span(f"pass {plan.name} b{plan.batch}"):
                 _, p_video, p_audio, _ = self._execute_pass(
@@ -311,9 +319,9 @@ class DataReplica(ExecutionRuntime):
                 state.timesteps[state.step_index],
                 state.scheduler,
                 state.audio_scheduler,
-                ref_mask=state.ref_mask,
                 ref_tokens=state.ref_tokens,
                 tokens_per_frame=state.video_grid.tokens_per_frame,
+                cached_guidance_deltas=state.cached_guidance_deltas,
             )
         end_step(state.lane)
         state.step_index += 1
@@ -372,11 +380,8 @@ class DataReplica(ExecutionRuntime):
         state.rotary_emb = self._rotary(refined, state.audio_grid)
         state.ref_tokens = state.refined_ref_tokens
         state.refined_ref_tokens = None
-        if state.settings.image_path:
-            state.ref_mask = torch.zeros((1, refined.tokens), device=self.device, dtype=torch.float32)
-            state.ref_mask[:, : refined.tokens_per_frame] = state.settings.image_strength
-        else:
-            state.ref_mask = None
+        state.cached_guidance_deltas.clear()
+        state.ref_token_mask = self._ref_token_mask(refined) if state.settings.image_path else None
         logger.debug(
             f"Request {state.request_id} refinement stage prepared: {refined.tokens} video tokens at "
             f"{refined.latent_height}x{refined.latent_width}, {len(state.timesteps)} steps"

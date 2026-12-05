@@ -318,7 +318,10 @@ def apply_fp8(transformer, layers, stage2_lora_strength=None):
             else:
                 layer = Fp8Linear(base)
             holder, attribute = resolve_parent(transformer, entry.path)
-            setattr(holder, attribute, layer)
+            if attribute.isdigit():
+                holder[int(attribute)] = layer
+            else:
+                setattr(holder, attribute, layer)
             bytes_before += entry.weight_bytes + entry.lora_bytes
             bytes_after += (
                 layer.weight_fp8.numel() * layer.weight_fp8.element_size()

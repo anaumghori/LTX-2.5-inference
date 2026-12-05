@@ -237,6 +237,13 @@ class LTX2Attention(nn.Module):
         return self.to_out[0](hidden_states)  # to_out[1] is a zero-probability dropout
 
 
+def _select_mod(param, ref_token_mask):
+    """Select between frame-0 and remaining-token AdaLN parameters without expanding intermediates."""
+    if ref_token_mask is None or param.shape[1] == 1:
+        return param
+    return torch.where(ref_token_mask, param[:, :1], param[:, 1:2])
+
+
 class LTX2VideoTransformerBlock(nn.Module):
     """One joint video-audio transformer block.
 
@@ -407,6 +414,7 @@ class LTX2VideoTransformerBlock(nn.Module):
         use_v2a_cross_attention=True,
         perturbation_mask=None,
         all_perturbed=None,
+        ref_token_mask=None,
     ):
         """Run one joint video-audio refinement step.
 
@@ -449,6 +457,8 @@ class LTX2VideoTransformerBlock(nn.Module):
         """
         batch_size = hidden_states.size(0)
         video_ada_params = self.get_mod_params(self.scale_shift_table, temb, batch_size)
+        if ref_token_mask is not None:
+            video_ada_params = tuple(_select_mod(param, ref_token_mask) for param in video_ada_params)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = video_ada_params[:6]
         if self.video_cross_attn_adaln:
             shift_text_q, scale_text_q, gate_text_q = video_ada_params[6:9]
@@ -1010,7 +1020,6 @@ class VideoTransformer(nn.Module):
 
         self.compiled_stage1_blocks = [wrap(index) for index in range(self.config.num_layers)]
         self.compiled_stage2_blocks = [wrap(index) for index in range(self.config.num_layers)]
-        self.compiled_blocks = self.compiled_stage1_blocks
 
     @torch.no_grad()
     def project_prompts(self, encoder_hidden_states, audio_encoder_hidden_states):
@@ -1160,6 +1169,7 @@ class VideoTransformer(nn.Module):
         all_perturbed=False,
         isolate_modalities=False,
         video_self_attention_mask=None,
+        ref_token_mask=None,
     ):
         if not 0 <= lo < hi <= len(self.transformer_blocks):
             raise ValueError(f"Blocks [{lo}, {hi}) do not fit in a stack of {len(self.transformer_blocks)} blocks.")
@@ -1250,6 +1260,7 @@ class VideoTransformer(nn.Module):
                 use_v2a_cross_attention=not isolate_modalities,
                 perturbation_mask=block_perturbation_mask,
                 all_perturbed=block_all_perturbed,
+                ref_token_mask=ref_token_mask,
             )
         if cache is not None and not reuse and cache.should_record():
             if region_start_states is None:
@@ -1267,13 +1278,16 @@ class VideoTransformer(nn.Module):
         return hidden_states, audio_hidden_states, bool(reuse)
 
     @torch.no_grad()
-    def finalize(self, hidden_states, audio_hidden_states, conditioning):
+    def finalize(self, hidden_states, audio_hidden_states, conditioning, ref_token_mask=None):
         if not self.with_output:
             raise RuntimeError("This half does not hold the transformer's output projections.")
         embedded_timestep = conditioning.embedded_timestep
         audio_embedded_timestep = conditioning.audio_embedded_timestep
         scale_shift_values = self.scale_shift_table[None, None] + embedded_timestep[:, :, None]
         shift, scale = scale_shift_values[:, :, 0], scale_shift_values[:, :, 1]
+        if ref_token_mask is not None:
+            shift = _select_mod(shift, ref_token_mask)
+            scale = _select_mod(scale, ref_token_mask)
         hidden_states = self.norm_out(hidden_states)
         hidden_states = hidden_states * (1 + scale) + shift
         output = self.proj_out(hidden_states)

@@ -23,7 +23,6 @@ class WriteJob:
     started: float
     video_buffer: object = None
     audio_buffer: object = None
-    copy_seconds: object = None
 
 
 class PinnedOutputPool:

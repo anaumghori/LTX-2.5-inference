@@ -9,7 +9,6 @@ import torch.nn as nn
 
 from src.device_memory import BYTES_PER_GB, release_device_memory, require_device_capacity
 from src.logging_utils import get_logger
-from src.telemetry import trace_span
 
 logger = get_logger(__name__)
 
@@ -482,22 +481,14 @@ class PinnedModuleStager:
             self.loaded = True
             return
         require_device_capacity(self.device, self.total_bytes, f"staging {self.name}")
-        with trace_span("transfer", f"{self.name}_h2d_stage", device=self.device, sync=True, reset_peak=True) as meta:
-            meta["component"] = self.name
-            meta["direction"] = "cpu_to_gpu"
-            meta["bytes"] = self.total_bytes
-            meta["gb"] = round(self.total_bytes / BYTES_PER_GB, 4)
-            meta["slabs"] = len(self._groups)
-            meta["oom_retry"] = False
-            try:
-                self._load_once()
-            except torch.OutOfMemoryError:
-                meta["oom_retry"] = True
-                logger.warning(
-                    f"CUDA OOM while staging {self.name} ({self.total_bytes / BYTES_PER_GB:.2f} GB) on "
-                    f"{self.device}; clearing allocator cache and retrying once"
-                )
-                self._load_once()
+        try:
+            self._load_once()
+        except torch.OutOfMemoryError:
+            logger.warning(
+                f"CUDA OOM while staging {self.name} ({self.total_bytes / BYTES_PER_GB:.2f} GB) on "
+                f"{self.device}; clearing allocator cache and retrying once"
+            )
+            self._load_once()
         logger.debug(f"Staged {self.name} onto {self.device} ({self.total_bytes / BYTES_PER_GB:.2f} GB)")
 
     def offload(self):
@@ -506,23 +497,15 @@ class PinnedModuleStager:
         if self.device.type != "cuda":
             self.loaded = False
             return
-        with trace_span("transfer", f"{self.name}_offload", device=self.device, sync=False) as meta:
-            meta["component"] = self.name
-            meta["direction"] = "gpu_to_cpu_rebind"
-            meta["bytes"] = self.total_bytes
-            meta["gb"] = round(self.total_bytes / BYTES_PER_GB, 4)
-            meta["zero_d2h_copy"] = True
-            try:
-                torch.cuda.current_stream(self.device).synchronize()
-                self._restore_masters()
-            finally:
-                self._device_storages.clear()
-                self.loaded = False
-            free, total = torch.cuda.mem_get_info(self.device)
-            empty_cache_triggered = free < MIN_FREE_FRACTION * total
-            meta["empty_cache_triggered"] = empty_cache_triggered
-            if empty_cache_triggered:
-                torch.cuda.empty_cache()
+        try:
+            torch.cuda.current_stream(self.device).synchronize()
+            self._restore_masters()
+        finally:
+            self._device_storages.clear()
+            self.loaded = False
+        free, total = torch.cuda.mem_get_info(self.device)
+        if free < MIN_FREE_FRACTION * total:
+            torch.cuda.empty_cache()
         logger.debug(f"Offloaded {self.name} from {self.device} with zero D2H copy")
 
     def close(self):

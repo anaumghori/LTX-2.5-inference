@@ -3,7 +3,7 @@ from pathlib import Path
 import torch
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-from src.device_memory import BYTES_PER_GB, device_memory, footprint_bytes, place_on_device, release_device_memory
+from src.device_memory import BYTES_PER_GB, device_memory, place_on_device, release_device_memory
 from src.logging_utils import get_logger
 from src.model.audio_vae import AudioVAE
 from src.model.conditioning import DurationHead, TextConnectors
@@ -18,7 +18,6 @@ from src.parallelism.data_replica import DataReplica
 from src.parallelism.offload import PinnedModuleStager, SharedModuleSlabs
 from src.parallelism.pipeline_back import BackHalf
 from src.parallelism.pipeline_front import FrontHalf
-from src.telemetry import record_snapshot, trace_span
 
 logger = get_logger(__name__)
 
@@ -176,53 +175,32 @@ def load_front_half(model_config, checkpoint_dir, engine_config, split, device, 
     """Build and load the first GPU's share of the pipeline-parallel model."""
     checkpoint_dir = Path(checkpoint_dir)
     logger.info(f"Loading the front half on {device} with dtype {dtype} ({split.describe()})")
-    with trace_span("component_load", "front_transformer", device=device, sync=True, reset_peak=True) as meta:
-        transformer = _load_transformer(
-            model_config,
-            checkpoint_dir,
-            engine_config,
-            block_range=range(0, split.split_index),
-            with_input=True,
-            with_output=False,
-            device=device,
-            dtype=dtype,
-            name="front transformer",
-        )
-        meta["weight_gb"] = round(footprint_bytes(transformer) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "tokenizer", device=device, sync=False) as meta:
-        tokenizer = _load_tokenizer(checkpoint_dir)
-        meta["residency"] = "cpu"
-    with trace_span("component_load", "text_encoder", device=device, sync=True, reset_peak=True) as meta:
-        text_encoder = place_on_device(
-            _load_text_encoder(checkpoint_dir, dtype), device, dtype, "the text encoder"
-        )
-        meta["weight_gb"] = round(footprint_bytes(text_encoder) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "connectors", device=device, sync=True, reset_peak=True) as meta:
-        connectors = _load_connectors(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(connectors) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "duration_head", device=device, sync=True, reset_peak=True) as meta:
-        duration_head = _load_duration_head(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(duration_head) / BYTES_PER_GB, 6)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "front_stage2_lora", device=device, sync=True, reset_peak=True) as meta:
-        lora_entries, connector_lora_entries = load_stage2_adapters(checkpoint_dir, engine_config)
-        apply_lora(transformer, lora_entries)
-        apply_lora(connectors, connector_lora_entries)
-        meta["installed"] = True
-        meta["residency"] = "gpu_resident"
-    if engine_config.fp8_layers:
-        with trace_span("component_load", "front_fp8_conversion", device=device, sync=True, reset_peak=True):
-            _convert_to_fp8(
-                transformer,
-                device,
-                engine_config.fp8_layers,
-                stage2_lora_strength=engine_config.generation.stage2_lora_strength,
-            )
-    else:
-        _convert_to_fp8(transformer, device, engine_config.fp8_layers)
+    transformer = _load_transformer(
+        model_config,
+        checkpoint_dir,
+        engine_config,
+        block_range=range(0, split.split_index),
+        with_input=True,
+        with_output=False,
+        device=device,
+        dtype=dtype,
+        name="front transformer",
+    )
+    tokenizer = _load_tokenizer(checkpoint_dir)
+    text_encoder = place_on_device(
+        _load_text_encoder(checkpoint_dir, dtype), device, dtype, "the text encoder"
+    )
+    connectors = _load_connectors(model_config, checkpoint_dir, device, dtype)
+    duration_head = _load_duration_head(model_config, checkpoint_dir, device, dtype)
+    lora_entries, connector_lora_entries = load_stage2_adapters(checkpoint_dir)
+    apply_lora(transformer, lora_entries)
+    apply_lora(connectors, connector_lora_entries)
+    _convert_to_fp8(
+        transformer,
+        device,
+        engine_config.fp8_layers,
+        stage2_lora_strength=engine_config.generation.stage2_lora_strength,
+    )
     return FrontHalf(
         model_config=model_config,
         engine_config=engine_config,
@@ -242,51 +220,29 @@ def load_back_half(model_config, checkpoint_dir, engine_config, split, device, d
     """Build and load the second GPU's share of the pipeline-parallel model."""
     checkpoint_dir = Path(checkpoint_dir)
     logger.info(f"Loading the back half on {device} with dtype {dtype} ({split.describe()})")
-    with trace_span("component_load", "back_transformer", device=device, sync=True, reset_peak=True) as meta:
-        transformer = _load_transformer(
-            model_config,
-            checkpoint_dir,
-            engine_config,
-            block_range=range(split.split_index, split.block_count),
-            with_input=False,
-            with_output=True,
-            device=device,
-            dtype=dtype,
-            name="back transformer",
-        )
-        meta["weight_gb"] = round(footprint_bytes(transformer) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "video_vae", device=device, sync=True, reset_peak=True) as meta:
-        vae = _load_video_vae(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(vae) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "audio_vae_decoder", device=device, sync=True, reset_peak=True) as meta:
-        audio_vae = _load_audio_vae(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(audio_vae) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "vocoder", device=device, sync=True, reset_peak=True) as meta:
-        vocoder = _load_vocoder(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(vocoder) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "latent_upsampler", device=device, sync=True, reset_peak=True) as meta:
-        upsampler = _load_upsampler(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(upsampler) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "back_stage2_lora", device=device, sync=True, reset_peak=True) as meta:
-        lora_entries, _ = load_stage2_adapters(checkpoint_dir, engine_config)
-        apply_lora(transformer, lora_entries)
-        meta["installed"] = True
-        meta["residency"] = "gpu_resident"
-    if engine_config.fp8_layers:
-        with trace_span("component_load", "back_fp8_conversion", device=device, sync=True, reset_peak=True):
-            _convert_to_fp8(
-                transformer,
-                device,
-                engine_config.fp8_layers,
-                stage2_lora_strength=engine_config.generation.stage2_lora_strength,
-            )
-    else:
-        _convert_to_fp8(transformer, device, engine_config.fp8_layers)
+    transformer = _load_transformer(
+        model_config,
+        checkpoint_dir,
+        engine_config,
+        block_range=range(split.split_index, split.block_count),
+        with_input=False,
+        with_output=True,
+        device=device,
+        dtype=dtype,
+        name="back transformer",
+    )
+    vae = _load_video_vae(model_config, checkpoint_dir, device, dtype)
+    audio_vae = _load_audio_vae(model_config, checkpoint_dir, device, dtype)
+    vocoder = _load_vocoder(model_config, checkpoint_dir, device, dtype)
+    upsampler = _load_upsampler(model_config, checkpoint_dir, device, dtype)
+    lora_entries, _ = load_stage2_adapters(checkpoint_dir)
+    apply_lora(transformer, lora_entries)
+    _convert_to_fp8(
+        transformer,
+        device,
+        engine_config.fp8_layers,
+        stage2_lora_strength=engine_config.generation.stage2_lora_strength,
+    )
     return BackHalf(
         model_config=model_config,
         engine_config=engine_config,
@@ -306,86 +262,43 @@ def load_data_replica(model_config, checkpoint_dir, engine_config, plan, device,
     """Build and load a full single-GPU replica with pinned or shared CPU staging for the text encoder."""
     checkpoint_dir = Path(checkpoint_dir)
     logger.info(f"Loading data-parallel replica on {device} with dtype {dtype} ({plan.describe()})")
-    record_snapshot("init", "before_model_load", device=device, sync=True)
-    with trace_span("component_load", "transformer", device=device, sync=True, reset_peak=True) as meta:
-        transformer = _load_transformer(
-            model_config,
-            checkpoint_dir,
-            engine_config,
-            block_range=range(0, plan.block_count),
-            with_input=True,
-            with_output=True,
-            device=device,
-            dtype=dtype,
-            name="replica transformer",
-        )
-        meta["weight_gb"] = round(footprint_bytes(transformer) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "connectors", device=device, sync=True, reset_peak=True) as meta:
-        connectors = _load_connectors(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(connectors) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "duration_head", device=device, sync=True, reset_peak=True) as meta:
-        duration_head = _load_duration_head(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(duration_head) / BYTES_PER_GB, 6)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "video_vae", device=device, sync=True, reset_peak=True) as meta:
-        vae = _load_video_vae(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(vae) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "audio_vae_decoder", device=device, sync=True, reset_peak=True) as meta:
-        audio_vae = _load_audio_vae(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(audio_vae) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "vocoder", device=device, sync=True, reset_peak=True) as meta:
-        vocoder = _load_vocoder(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(vocoder) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "latent_upsampler", device=device, sync=True, reset_peak=True) as meta:
-        upsampler = _load_upsampler(model_config, checkpoint_dir, device, dtype)
-        meta["weight_gb"] = round(footprint_bytes(upsampler) / BYTES_PER_GB, 4)
-        meta["residency"] = "gpu_resident"
-    with trace_span("component_load", "stage2_lora", device=device, sync=True, reset_peak=True) as meta:
-        lora_entries, connector_lora_entries = load_stage2_adapters(checkpoint_dir, engine_config)
-        apply_lora(transformer, lora_entries)
-        apply_lora(connectors, connector_lora_entries)
-        meta["installed"] = True
-        meta["residency"] = "gpu_resident"
-    if engine_config.fp8_layers:
-        with trace_span("component_load", "fp8_conversion", device=device, sync=True, reset_peak=True):
-            _convert_to_fp8(
-                transformer,
-                device,
-                engine_config.fp8_layers,
-                stage2_lora_strength=engine_config.generation.stage2_lora_strength,
-            )
-    else:
-        _convert_to_fp8(transformer, device, engine_config.fp8_layers)
-    with trace_span("component_load", "tokenizer", device=device, sync=False) as meta:
-        tokenizer = _load_tokenizer(checkpoint_dir)
-        meta["residency"] = "cpu"
+    transformer = _load_transformer(
+        model_config,
+        checkpoint_dir,
+        engine_config,
+        block_range=range(0, plan.block_count),
+        with_input=True,
+        with_output=True,
+        device=device,
+        dtype=dtype,
+        name="replica transformer",
+    )
+    connectors = _load_connectors(model_config, checkpoint_dir, device, dtype)
+    duration_head = _load_duration_head(model_config, checkpoint_dir, device, dtype)
+    vae = _load_video_vae(model_config, checkpoint_dir, device, dtype)
+    audio_vae = _load_audio_vae(model_config, checkpoint_dir, device, dtype)
+    vocoder = _load_vocoder(model_config, checkpoint_dir, device, dtype)
+    upsampler = _load_upsampler(model_config, checkpoint_dir, device, dtype)
+    lora_entries, connector_lora_entries = load_stage2_adapters(checkpoint_dir)
+    apply_lora(transformer, lora_entries)
+    apply_lora(connectors, connector_lora_entries)
+    _convert_to_fp8(
+        transformer,
+        device,
+        engine_config.fp8_layers,
+        stage2_lora_strength=engine_config.generation.stage2_lora_strength,
+    )
+    tokenizer = _load_tokenizer(checkpoint_dir)
     if shared_text_encoder is not None:
         manifest, dup_fds = shared_text_encoder
-        with trace_span("component_load", "text_encoder_shared_bind", device=device, sync=True, reset_peak=True) as meta:
-            text_encoder = _build_text_encoder_shell(checkpoint_dir)
-            text_encoder_stager = PinnedModuleStager.from_shared_slabs(
-                text_encoder, manifest, dup_fds, device, "text_encoder"
-            )
-            meta["host_shared_gb"] = round(text_encoder_stager.total_bytes / BYTES_PER_GB, 4)
-            meta["slabs"] = len(text_encoder_stager._groups)
-            meta["residency"] = "shared_host_ram"
+        text_encoder = _build_text_encoder_shell(checkpoint_dir)
+        text_encoder_stager = PinnedModuleStager.from_shared_slabs(
+            text_encoder, manifest, dup_fds, device, "text_encoder"
+        )
     else:
-        with trace_span("component_load", "text_encoder_cpu_load", device=device, sync=False) as meta:
-            text_encoder = _load_text_encoder(checkpoint_dir, dtype)
-            meta["weight_gb"] = round(footprint_bytes(text_encoder) / BYTES_PER_GB, 4)
-            meta["residency"] = "cpu"
-        with trace_span("component_load", "text_encoder_pin_stage", device=device, sync=True, reset_peak=True) as meta:
-            text_encoder_stager = PinnedModuleStager(text_encoder, device, "text_encoder")
-            meta["host_pinned_gb"] = round(text_encoder_stager.total_bytes / BYTES_PER_GB, 4)
-            meta["slabs"] = len(text_encoder_stager._groups)
-            meta["residency"] = "pinned_host_ram"
+        text_encoder = _load_text_encoder(checkpoint_dir, dtype)
+        text_encoder_stager = PinnedModuleStager(text_encoder, device, "text_encoder")
     release_device_memory(device)
-    record_snapshot("init", "after_model_load", device=device, sync=True)
     return DataReplica(
         model_config=model_config,
         engine_config=engine_config,

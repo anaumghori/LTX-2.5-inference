@@ -90,12 +90,11 @@ class FrontHalf(ExecutionRuntime):
             video_grid.latent_height,
             video_grid.latent_width,
         )
-        ref_mask = None
+        ref_token_mask = None
         noise = torch.randn(shape, generator=generator, device=device, dtype=torch.float32)
         latents = pack_video_latents(noise, patch_size, patch_size_t)
         if settings.image_path:
-            ref_mask = torch.zeros((1, video_grid.tokens), device=device, dtype=torch.float32)
-            ref_mask[:, : video_grid.tokens_per_frame] = settings.image_strength
+            ref_token_mask = self._ref_token_mask(video_grid)
         audio_shape = (1, self.geometry.audio_latent_channels, audio_grid.frames, audio_grid.mel_bins)
         audio_latents = pack_audio_latents(
             torch.randn(audio_shape, generator=generator, device=device, dtype=torch.float32)
@@ -135,7 +134,7 @@ class FrontHalf(ExecutionRuntime):
             keyframes_mask=self._keyframes_mask(video_grid),
             rotary_emb=self._rotary(video_grid, audio_grid),
             cache=cache,
-            ref_mask=ref_mask,
+            ref_token_mask=ref_token_mask,
             conditioning_sent=set(),
             video_grid=video_grid,
             audio_grid=audio_grid,
@@ -179,11 +178,9 @@ class FrontHalf(ExecutionRuntime):
         latent_model_input = torch.cat([lane.latents] * batch).to(self.dtype)
         audio_model_input = torch.cat([lane.audio_latents] * batch).to(self.dtype)
         timestep = timestep.expand(batch)
-        if lane.ref_mask is not None:
-            step_ref_mask = lane.ref_mask.repeat((batch,) + (1,) * (lane.ref_mask.ndim - 1))
-            video_timestep = timestep.unsqueeze(-1) * (1 - step_ref_mask)
-        else:
-            video_timestep = timestep
+        video_timestep = self._video_timestep(
+            timestep, lane.stage_settings.image_strength, lane.ref_token_mask is not None
+        )
         with lora_strength(self._adapter_strength(lane)), stage_backends(self._backend_stage(lane)):
             hidden_states, audio_hidden_states, conditioning = self.transformer.run_input(
                 latent_model_input,
@@ -223,9 +220,12 @@ class FrontHalf(ExecutionRuntime):
         if plan.cached:
             lane.step_reuse = reuse
         if plan.name == "cfg":
-            follow = stg_pass_after_decision(lane.passes, self.plan, reuse)
-            if follow is not None and follow.needs_front:
-                lane.queue.insert(0, follow)
+            if lane.step_reuse:
+                lane.queue.clear()
+            else:
+                follow = stg_pass_after_decision(lane.passes, reuse)
+                if follow is not None and follow.needs_front:
+                    lane.queue.insert(0, follow)
 
     @torch.no_grad()
     def adopt_step_latents(self, lane, video, audio):
@@ -269,11 +269,7 @@ class FrontHalf(ExecutionRuntime):
         lane.video_grid = refined
         lane.keyframes_mask = self._keyframes_mask(refined)
         lane.rotary_emb = self._rotary(refined, lane.audio_grid)
-        if settings.image_path:
-            lane.ref_mask = torch.zeros((1, refined.tokens), device=self.device, dtype=torch.float32)
-            lane.ref_mask[:, : refined.tokens_per_frame] = settings.image_strength
-        else:
-            lane.ref_mask = None
+        lane.ref_token_mask = self._ref_token_mask(refined) if settings.image_path else None
 
     @torch.no_grad()
     def adopt_refined_state(self, lane, video, audio):

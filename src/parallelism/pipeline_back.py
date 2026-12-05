@@ -32,6 +32,7 @@ class BackLane(ExecutionState):
     refined_ref_tokens: Optional[torch.Tensor]
     conditioning: dict
     text_guidance: bool = False
+    cached_guidance_deltas: dict = dataclasses.field(default_factory=dict)
 
 
 class BackHalf(ExecutionRuntime):
@@ -71,7 +72,7 @@ class BackHalf(ExecutionRuntime):
         audio_grid = self.geometry.audio_grid(num_frames)
         ref_tokens = None
         refined_ref_tokens = None
-        ref_mask = None
+        ref_token_mask = None
         if settings.image_path:
             ref_tokens, refined_ref_tokens = self.encode_reference_tokens(
                 self.vae,
@@ -80,8 +81,7 @@ class BackHalf(ExecutionRuntime):
                 settings.width,
                 include_refined=settings.higher_resolution,
             )
-            ref_mask = torch.zeros((1, video_grid.tokens), device=self.device, dtype=torch.float32)
-            ref_mask[:, : video_grid.tokens_per_frame] = settings.image_strength
+            ref_token_mask = self._ref_token_mask(video_grid)
         lane = BackLane(
             request_id=request_id,
             lane=lane_index,
@@ -103,7 +103,7 @@ class BackHalf(ExecutionRuntime):
             predictions={},
             cfg_conditioning=None,
             rotary_emb=None,
-            ref_mask=ref_mask,
+            ref_token_mask=ref_token_mask,
             conditioning={},
             ref_tokens=ref_tokens,
             refined_ref_tokens=refined_ref_tokens,
@@ -141,6 +141,7 @@ class BackHalf(ExecutionRuntime):
         lane.step_index = 0
         lane.step_reuse = False
         lane.predictions = {}
+        lane.cached_guidance_deltas.clear()
         lane.captured = {}
         lane.cfg_conditioning = None
         lane.conditioning = {}
@@ -159,6 +160,7 @@ class BackHalf(ExecutionRuntime):
         self._open_step(lane)
         lane.queue = [plan for plan in lane.passes if plan.name != "stg"]
         lane.predictions = {}
+        lane.cached_guidance_deltas.clear()
         lane.captured = {}
 
     def _run_blocks(self, lane, plan, hidden_states, audio_hidden_states, conditioning, reuse):
@@ -175,7 +177,12 @@ class BackHalf(ExecutionRuntime):
                 capture_block=self.plan.stg_start if plan.captures else None,
                 captured_states=lane.captured,
             )
-            video, audio = self.transformer.finalize(hidden_states, audio_hidden_states, conditioning)
+            video, audio = self.transformer.finalize(
+                hidden_states,
+                audio_hidden_states,
+                conditioning,
+                ref_token_mask=lane.ref_token_mask,
+            )
         return used, video, audio
 
     def accept_pass(self, lane, plan, header, tensors):
@@ -281,9 +288,12 @@ class BackHalf(ExecutionRuntime):
     def finish_pass(self, lane, plan):
         self._pop_plan(lane, plan)
         if plan.name == "cfg":
-            follow = stg_pass_after_decision(lane.passes, self.plan, lane.step_reuse)
-            if follow is not None:
-                lane.queue.insert(0, follow)
+            if lane.step_reuse:
+                lane.queue.clear()
+            else:
+                follow = stg_pass_after_decision(lane.passes, lane.step_reuse)
+                if follow is not None:
+                    lane.queue.insert(0, follow)
 
     def finish_step(self, lane):
         """Combine a step's pass predictions into one sampler step and return the new latents."""
@@ -297,13 +307,14 @@ class BackHalf(ExecutionRuntime):
             lane.timesteps[lane.step_index],
             lane.scheduler,
             lane.audio_scheduler,
-            ref_mask=lane.ref_mask,
             ref_tokens=lane.ref_tokens,
             tokens_per_frame=lane.video_grid.tokens_per_frame,
+            cached_guidance_deltas=lane.cached_guidance_deltas,
         )
         lane.step_index += 1
         lane.queue = []
         lane.predictions = {}
+        lane.cached_guidance_deltas.clear()
         lane.captured = {}
         end_step(lane.lane)
         return lane.latents, lane.audio_latents
@@ -367,11 +378,7 @@ class BackHalf(ExecutionRuntime):
         lane.audio_latents = refined_audio_latents
         lane.ref_tokens = lane.refined_ref_tokens
         lane.refined_ref_tokens = None
-        if lane.settings.image_path:
-            lane.ref_mask = torch.zeros((1, refined.tokens), device=self.device, dtype=torch.float32)
-            lane.ref_mask[:, : refined.tokens_per_frame] = lane.settings.image_strength
-        else:
-            lane.ref_mask = None
+        lane.ref_token_mask = self._ref_token_mask(refined) if lane.settings.image_path else None
         self.start_stage(lane, 1)
         self.begin_step(lane)
         logger.debug(

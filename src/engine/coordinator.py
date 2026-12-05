@@ -30,7 +30,6 @@ logger = get_logger(__name__)
 PIPELINE_ROLES = ("front", "back")
 TERMINATE_JOIN_SECONDS = 10.0
 KILL_JOIN_SECONDS = 5.0
-MAX_RETAINED_METRICS = 1024
 DURATION_AGING_WINDOW_SECONDS = 15.0
 
 
@@ -53,7 +52,6 @@ class _PipelineLane:
         self.request_id = 0
         self.front_released = True
         self.back_released = True
-        self.result = None
         self.error = None
         self.cancel_requested = False
 
@@ -92,33 +90,7 @@ class _BaseCoordinator:
         self._connections = {}
         self._processes = {}
         self._memory_reports = {}
-        self._request_metrics = collections.OrderedDict()
-        self._metrics_lock = threading.Lock()
         self._control = None
-
-    def _update_request_metrics(self, request_id, **fields):
-        with self._metrics_lock:
-            entry = self._request_metrics.get(request_id)
-            if entry is None:
-                entry = {}
-                self._request_metrics[request_id] = entry
-            entry.update(fields)
-            self._request_metrics.move_to_end(request_id)
-            while len(self._request_metrics) > MAX_RETAINED_METRICS:
-                self._request_metrics.popitem(last=False)
-
-    def memory_reports(self):
-        return copy.deepcopy(self._memory_reports)
-
-    def request_metrics(self, request_id):
-        """Return a snapshot of collected metrics for one request, or None if absent."""
-        with self._metrics_lock:
-            return copy.deepcopy(self._request_metrics.get(request_id))
-
-    def all_request_metrics(self):
-        """Return snapshots of all retained per-request metrics."""
-        with self._metrics_lock:
-            return copy.deepcopy(dict(self._request_metrics))
 
     @staticmethod
     def _configure_worker_env(threads_divisor=4):
@@ -429,22 +401,10 @@ class PipelineCoordinator(_BaseCoordinator):
             for lane in self._lanes:
                 if lane.record is not None:
                     lane.record.status = RequestStatus.FAILED
-                    self._update_request_metrics(
-                        lane.record.request_id,
-                        status="failed",
-                        completed_monotonic=time.monotonic(),
-                        error=str(error),
-                    )
                     self._fail_future(lane.record.future, error)
                     self._release(lane)
             for record in self._decoding.values():
                 record.status = RequestStatus.FAILED
-                self._update_request_metrics(
-                    record.request_id,
-                    status="failed",
-                    completed_monotonic=time.monotonic(),
-                    error=str(error),
-                )
                 self._fail_future(record.future, error)
             self._decoding.clear()
             self._abandon_waiting(error)
@@ -520,13 +480,7 @@ class PipelineCoordinator(_BaseCoordinator):
             )
             return
         if kind == "prepared":
-            prepared_at = time.monotonic()
             if role == "front":
-                fields = {"front_prepared_monotonic": prepared_at}
-                dispatched_at = (self.request_metrics(lane.request_id) or {}).get("dispatched_monotonic")
-                if dispatched_at is not None:
-                    fields["prepare_seconds"] = round(prepared_at - dispatched_at, 4)
-                self._update_request_metrics(lane.request_id, **fields)
                 self._send("back", {
                     "kind": "frames",
                     "request_id": event["request_id"],
@@ -534,9 +488,6 @@ class PipelineCoordinator(_BaseCoordinator):
                     "num_frames": event["num_frames"],
                 })
             else:
-                self._update_request_metrics(
-                    lane.request_id, back_prepared_monotonic=prepared_at
-                )
                 self._send("front", {
                     "kind": "begin",
                     "request_id": event["request_id"],
@@ -547,14 +498,6 @@ class PipelineCoordinator(_BaseCoordinator):
             record = lane.record
             if record is not None:
                 self._decoding[record.request_id] = record
-                denoised_at = time.monotonic()
-                fields = {"status": "decoding", "denoised_monotonic": denoised_at}
-                back_prepared_at = (self.request_metrics(record.request_id) or {}).get(
-                    "back_prepared_monotonic"
-                )
-                if back_prepared_at is not None:
-                    fields["denoise_wall_seconds"] = round(denoised_at - back_prepared_at, 4)
-                self._update_request_metrics(record.request_id, **fields)
                 lane.record = None
             lane.back_released = True
             self._finish_front(lane, decoding=True)
@@ -590,25 +533,13 @@ class PipelineCoordinator(_BaseCoordinator):
             with self._submission_cond:
                 if not self._submissions:
                     return
-                request, future, submitted_at = self._submissions.popleft()
+                request, future, _ = self._submissions.popleft()
                 self._submission_cond.notify()
             if future.cancelled():
                 continue
             request_id = self._next_request_id
             self._next_request_id += 1
-            dispatched_at = time.monotonic()
             settings = self._build_settings(request_id, request)
-            self._update_request_metrics(
-                request_id,
-                role="pipeline",
-                devices=[f"cuda:{device}" for device in self.device_plan.devices],
-                lane=lane.index,
-                split=self.split.describe(),
-                submitted_monotonic=submitted_at,
-                dispatched_monotonic=dispatched_at,
-                dispatch_overhead_seconds=round(dispatched_at - submitted_at, 6),
-                status="admitted",
-            )
             lane.record = _RequestRecord(
                 request_id=request_id,
                 request=request,
@@ -620,7 +551,6 @@ class PipelineCoordinator(_BaseCoordinator):
             lane.request_id = request_id
             lane.front_released = False
             lane.back_released = False
-            lane.result = None
             lane.error = None
             lane.cancel_requested = False
             message = {
@@ -641,9 +571,6 @@ class PipelineCoordinator(_BaseCoordinator):
         lane.cancel_requested = True
         if lane.record is not None:
             lane.record.status = RequestStatus.CANCELLED
-            self._update_request_metrics(
-                lane.request_id, cancel_requested_monotonic=time.monotonic()
-            )
         logger.info(f"Request {lane.request_id} cancelled by its caller")
         self._cancel_half("front", lane)
         self._cancel_half("back", lane)
@@ -674,26 +601,6 @@ class PipelineCoordinator(_BaseCoordinator):
         request_id = event["request_id"]
         record = self._decoding.pop(request_id, None)
         self._send("front", {"kind": "request_finished", "request_id": request_id})
-        completed_at = time.monotonic()
-        cancelled = record is None or record.future.cancelled()
-        fields = {
-            "status": "cancelled" if cancelled else "completed",
-            "completed_monotonic": completed_at,
-            "frames": int(event["frames"]),
-            "duration_seconds": float(event["duration_seconds"]),
-        }
-        existing = self.request_metrics(request_id) or {}
-        if existing.get("submitted_monotonic") is not None:
-            fields["end_to_end_seconds"] = round(completed_at - existing["submitted_monotonic"], 4)
-        if existing.get("dispatched_monotonic") is not None:
-            fields["execution_wall_seconds"] = round(
-                completed_at - existing["dispatched_monotonic"], 4
-            )
-        if existing.get("denoised_monotonic") is not None:
-            fields["decode_write_seconds"] = round(
-                completed_at - existing["denoised_monotonic"], 4
-            )
-        self._update_request_metrics(request_id, **fields)
         if record is None:
             return
         self._publish_result(record, event)
@@ -702,12 +609,6 @@ class PipelineCoordinator(_BaseCoordinator):
         request_id = event["request_id"]
         record = self._decoding.pop(request_id, None)
         self._send("front", {"kind": "request_finished", "request_id": request_id})
-        self._update_request_metrics(
-            request_id,
-            status="failed",
-            completed_monotonic=time.monotonic(),
-            error=event.get("error"),
-        )
         if record is None or record.future.cancelled():
             return
         record.status = RequestStatus.FAILED
@@ -721,20 +622,9 @@ class PipelineCoordinator(_BaseCoordinator):
             return
         if lane.error is not None and not record.future.cancelled():
             record.status = RequestStatus.FAILED
-            self._update_request_metrics(
-                record.request_id,
-                status="failed",
-                completed_monotonic=time.monotonic(),
-                error=str(lane.error),
-            )
             self._fail_future(record.future, lane.error)
-        elif lane.result is not None:
-            self._publish_result(record, lane.result)
         else:
             record.status = RequestStatus.CANCELLED
-            self._update_request_metrics(
-                record.request_id, status="cancelled", completed_monotonic=time.monotonic()
-            )
             if not record.future.done():
                 record.future.cancel()
             logger.info(f"Request {record.request_id} cancelled before it produced a result")
@@ -746,7 +636,6 @@ class PipelineCoordinator(_BaseCoordinator):
         lane.request_id = 0
         lane.front_released = True
         lane.back_released = True
-        lane.result = None
         lane.error = None
         lane.cancel_requested = False
 
@@ -996,12 +885,6 @@ class DataCoordinator(_BaseCoordinator):
         slot.healthy = False
         if slot.record is not None:
             record = slot.record
-            self._update_request_metrics(
-                record.request_id,
-                status="failed",
-                completed_monotonic=time.monotonic(),
-                error=str(error),
-            )
             if not record.future.cancelled():
                 record.status = RequestStatus.FAILED
                 self._fail_future(record.future, error)
@@ -1013,12 +896,6 @@ class DataCoordinator(_BaseCoordinator):
         slot.cancel_requested = False
         for req_id in [rid for rid, (owner, _) in self._writing.items() if owner == slot.role]:
             _, record = self._writing.pop(req_id)
-            self._update_request_metrics(
-                req_id,
-                status="failed",
-                completed_monotonic=time.monotonic(),
-                error=str(error),
-            )
             if not record.future.cancelled():
                 record.status = RequestStatus.FAILED
                 self._fail_future(record.future, error)
@@ -1047,16 +924,7 @@ class DataCoordinator(_BaseCoordinator):
             return
         if kind == "gpu_free":
             if event.get("request_id") == slot.request_id:
-                req_id = slot.request_id
-                gpu_free_at = time.monotonic()
-                worker_metrics = event.get("metrics") or {}
-                self._update_request_metrics(
-                    req_id,
-                    status="writing",
-                    coordinator_gpu_free_monotonic=gpu_free_at,
-                    **worker_metrics,
-                )
-                self._writing[req_id] = (slot.role, slot.record)
+                self._writing[slot.request_id] = (slot.role, slot.record)
                 slot.record = None
                 slot.request_id = 0
                 slot.busy = False
@@ -1064,22 +932,6 @@ class DataCoordinator(_BaseCoordinator):
             return
         if kind == "completed":
             req_id = event["request_id"]
-            completed_at = time.monotonic()
-            existing = self.request_metrics(req_id) or {}
-            submitted_at = existing.get("submitted_monotonic")
-            dispatched_at = existing.get("dispatched_monotonic")
-            completion_fields = {
-                "status": "completed",
-                "completed_monotonic": completed_at,
-                "write_seconds": event.get("write_seconds"),
-            }
-            if event.get("d2h_copy_seconds") is not None:
-                completion_fields["d2h_copy_seconds"] = event["d2h_copy_seconds"]
-            if submitted_at is not None:
-                completion_fields["end_to_end_seconds"] = round(completed_at - submitted_at, 4)
-            if dispatched_at is not None:
-                completion_fields["execution_wall_seconds"] = round(completed_at - dispatched_at, 4)
-            self._update_request_metrics(req_id, **completion_fields)
             _, record = self._writing.pop(req_id, (None, None))
             if PROFILING_ENABLED:
                 self._send_profile_event({"op": "finish", "request_id": req_id})
@@ -1088,12 +940,6 @@ class DataCoordinator(_BaseCoordinator):
             return
         if kind == "write_failed":
             req_id = event["request_id"]
-            self._update_request_metrics(
-                req_id,
-                status="failed",
-                completed_monotonic=time.monotonic(),
-                error=event.get("error"),
-            )
             _, record = self._writing.pop(req_id, (None, None))
             if PROFILING_ENABLED:
                 self._send_profile_event({"op": "finish", "request_id": req_id})
@@ -1103,11 +949,6 @@ class DataCoordinator(_BaseCoordinator):
             return
         if kind == "cancelled":
             if event.get("request_id") == slot.request_id:
-                self._update_request_metrics(
-                    slot.request_id,
-                    status="cancelled",
-                    completed_monotonic=time.monotonic(),
-                )
                 record = slot.record
                 slot.record = None
                 slot.request_id = 0
@@ -1120,12 +961,6 @@ class DataCoordinator(_BaseCoordinator):
             return
         if kind == "failed":
             if event.get("request_id") == slot.request_id:
-                self._update_request_metrics(
-                    slot.request_id,
-                    status="failed",
-                    completed_monotonic=time.monotonic(),
-                    error=event.get("error"),
-                )
                 record = slot.record
                 slot.record = None
                 slot.request_id = 0
@@ -1176,14 +1011,13 @@ class DataCoordinator(_BaseCoordinator):
             with self._submission_cond:
                 if not self._submissions:
                     return
-                request, future, submitted_at = self._pop_next_submission()
+                request, future, _ = self._pop_next_submission()
                 self._submission_cond.notify()
             if future.cancelled():
                 continue
             self._next_replica = (slot.index + 1) % n
             request_id = self._next_request_id
             self._next_request_id += 1
-            dispatched_at = time.monotonic()
             settings = self._build_settings(request_id, request)
             slot.record = _RequestRecord(
                 request_id=request_id,
@@ -1191,21 +1025,11 @@ class DataCoordinator(_BaseCoordinator):
                 settings=settings,
                 future=future,
                 status=RequestStatus.ADMITTED,
-                started=dispatched_at,
+                started=time.monotonic(),
             )
             slot.request_id = request_id
             slot.busy = True
             slot.cancel_requested = False
-            self._update_request_metrics(
-                request_id,
-                role=slot.role,
-                device=f"cuda:{slot.device_index}",
-                device_index=slot.device_index,
-                submitted_monotonic=submitted_at,
-                dispatched_monotonic=dispatched_at,
-                dispatch_overhead_seconds=round(dispatched_at - submitted_at, 6),
-                status="admitted",
-            )
             self._send(slot.role, {
                 "kind": "admit",
                 "request_id": request_id,

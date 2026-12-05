@@ -10,13 +10,6 @@ from src.model.common import resolve_num_frames
 from src.model.scheduler import FlowMatchEulerScheduler, calculate_shift, rescale_noise_cfg, retrieve_timesteps
 
 
-def select_positive_branch(tensor, text_guidance):
-    """Picks the positive half of a [negative, positive] prompt batch"""
-    if tensor is None:
-        return None
-    return tensor.chunk(2, dim=0)[1] if text_guidance else tensor
-
-
 def pack_video_latents(latents, patch_size=1, patch_size_t=1):
     """Packs spatiotemporal patches of video latents into transformer tokens.
     Args:
@@ -290,9 +283,9 @@ def combine_guided_step(
     scheduler,
     audio_scheduler,
     *,
-    ref_mask=None,
     ref_tokens=None,
     tokens_per_frame=0,
+    cached_guidance_deltas=None,
 ):
     """Combine a step's pass predictions into one guided Euler step and pin any reference frame."""
     video_velocity, audio_velocity = predictions["cfg"]
@@ -321,6 +314,10 @@ def combine_guided_step(
         audio_x0_stg = audio_latents - audio_velocity_stg.float() * audio_sigma
         video_stg_delta = settings.stg_scale * (video_x0 - video_x0_stg)
         audio_stg_delta = settings.audio_stg_scale * (audio_x0 - audio_x0_stg)
+        if cached_guidance_deltas is not None:
+            cached_guidance_deltas["stg"] = (video_stg_delta, audio_stg_delta)
+    elif cached_guidance_deltas is not None and "stg" in cached_guidance_deltas:
+        video_stg_delta, audio_stg_delta = cached_guidance_deltas["stg"]
     else:
         video_stg_delta = audio_stg_delta = 0
     if "modality" in predictions:
@@ -329,6 +326,10 @@ def combine_guided_step(
         audio_x0_modality = audio_latents - audio_velocity_modality.float() * audio_sigma
         video_modality_delta = (settings.modality_scale - 1) * (video_x0 - video_x0_modality)
         audio_modality_delta = (settings.audio_modality_scale - 1) * (audio_x0 - audio_x0_modality)
+        if cached_guidance_deltas is not None:
+            cached_guidance_deltas["modality"] = (video_modality_delta, audio_modality_delta)
+    elif cached_guidance_deltas is not None and "modality" in cached_guidance_deltas:
+        video_modality_delta, audio_modality_delta = cached_guidance_deltas["modality"]
     else:
         video_modality_delta = audio_modality_delta = 0
     video_guided_x0 = rescale_noise_cfg(
@@ -345,7 +346,7 @@ def combine_guided_step(
     audio_guided_velocity = (audio_latents - audio_guided_x0) / audio_sigma
     latents = scheduler.step(video_guided_velocity, timestep, latents)
     audio_latents = audio_scheduler.step(audio_guided_velocity, timestep, audio_latents)
-    if ref_mask is not None and ref_tokens is not None:
+    if ref_tokens is not None:
         # The reference frame is the leading token block, so the blend runs in packed
         # space: strength 1.0 pins it exactly and lower values let it drift.
         latents[:, :tokens_per_frame] = (

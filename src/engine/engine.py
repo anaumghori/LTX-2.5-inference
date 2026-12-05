@@ -55,14 +55,6 @@ class Engine:
     def close(self):
         self._coordinator.close()
 
-    def memory_reports(self):
-        return self._coordinator.memory_reports()
-
-    def request_metrics(self, request_id=None):
-        if request_id is None:
-            return self._coordinator.all_request_metrics()
-        return self._coordinator.request_metrics(request_id)
-
     def __enter__(self):
         return self
 

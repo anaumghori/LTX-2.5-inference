@@ -46,15 +46,8 @@ class MessageHeader:
     video_width: int = 0
     audio_tokens: int = 0
     audio_width: int = 0
-    steps_total: int = 0
     payload_count: int = 0
-    # The sender's count of the messages it has posted in this direction. Two workers that
-    # fall out of step then disagree at the first message, rather than at whatever a semantic
-    # mismatch happens to look like later on.
     seq: int = 0
-    # Whether this message carries the stage-constant prompt conditioning, which only the
-    # first pass of a (stage, batch) pair does; every later pass rebuilds it from the copy
-    # its receiver kept. Only a pass can carry it.
     carries_conditioning: bool = False
 
     def describe(self):

@@ -8,7 +8,7 @@ import time
 import torch
 
 from src.config import EngineConfig
-from src.device_memory import BYTES_PER_GB, device_memory, release_device_memory
+from src.device_memory import device_memory, release_device_memory
 from src.engine.media import PINNED_POOL_LIMIT, PinnedOutputPool, WriteJob, copy_decoded_to_host, write_media_files
 from src.engine.protocol import WakeSignal
 from src.logging_utils import get_logger
@@ -33,7 +33,6 @@ from src.profiling import (
     should_forward_image_encoding,
     span,
 )
-from src.telemetry import begin_request, configure_worker, end_request, record_snapshot, trace_span
 
 logger = get_logger(__name__)
 
@@ -145,11 +144,10 @@ class DataWorker:
             # Data replicas decode one clip sequentially per worker, so fixed-tile conv autotuning
             # stays thread-safe and pays off across every temporal and spatial tile.
             torch.backends.cudnn.benchmark = True
-        configure_worker(self.role, self.device)
         verification = verify_attention_backends(self.device)
         if verification["verified"]:
             logger.info(
-                f"Attention: {verification['kernel']} {verification['version']} for stage-2 video "
+                f"Attention: {verification['kernel']} {verification['version']} for video "
                 f"self-attention on {verification['device']}, SDPA on every other path"
             )
         else:
@@ -283,10 +281,7 @@ class DataWorker:
             if job is None:
                 return
             try:
-                copy_started = time.monotonic()
-                with span("d2h copy"), trace_span(
-                    "stage", "d2h_copy", device=self.device, sync=False, request_id=job.request
-                ):
+                with span("d2h copy"):
                     video_frames, audio_samples, video_buf, audio_buf = copy_decoded_to_host(
                         job.video,
                         job.audio,
@@ -294,7 +289,6 @@ class DataWorker:
                         self._pinned_pool,
                         ready_event=job.ready_event,
                     )
-                copy_seconds = round(time.monotonic() - copy_started, 4)
             except BaseException as error:
                 logger.exception(f"Request {job.request} failed while copying its output to host memory")
                 self.completed_jobs.put({
@@ -313,22 +307,13 @@ class DataWorker:
                     started=time.monotonic(),
                     video_buffer=video_buf,
                     audio_buffer=audio_buf,
-                    copy_seconds=copy_seconds,
                 ))
             finally:
-                completed_request_id = job.request
                 job.video = None
                 job.audio = None
                 job.ready_event = None
                 if self.copy_queue.empty():
                     self._copy_idle.set()
-                record_snapshot(
-                    "lifecycle",
-                    "post_d2h_release",
-                    device=self.device,
-                    sync=False,
-                    request_id=completed_request_id,
-                )
 
     def _write_loop(self):
         while True:
@@ -336,9 +321,7 @@ class DataWorker:
             if job is None:
                 return
             try:
-                with span("write"), trace_span(
-                    "stage", "write_media", device=None, sync=False, request_id=job.request
-                ):
+                with span("write"):
                     files = write_media_files(
                         self.config.results_dir,
                         job.request,
@@ -364,8 +347,6 @@ class DataWorker:
                     "kind": "completed",
                     "role": self.role,
                     "request_id": job.request,
-                    "write_seconds": round(elapsed, 4),
-                    "d2h_copy_seconds": job.copy_seconds,
                     **files,
                 })
                 self._main_wake.set()
@@ -460,17 +441,12 @@ class DataWorker:
         state = None
         payload = None
         try:
-            worker_started = time.monotonic()
-            if self.device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(self.device)
-            begin_request(request_id, self.device)
             self._check_cancelled()
             if not self._copy_idle.is_set():
                 logger.debug(
                     f"Request {request_id} on {self.role} waiting for prior D2H output copy to release GPU memory"
                 )
                 self._copy_idle.wait()
-            prepare_started = time.monotonic()
             remote_image_capture = settings.image_path and should_forward_image_encoding(request_id)
             if settings.image_path:
                 if remote_image_capture:
@@ -482,18 +458,8 @@ class DataWorker:
                 else:
                     begin_image_encoding(request_id)
             try:
-                with span("prepare"), trace_span("stage", "prepare", device=self.device, sync=True, reset_peak=True) as meta:
+                with span("prepare"):
                     state = self.replica.prepare(request_id, settings)
-                    meta["num_frames"] = state.video_grid.num_frames
-                    meta["latent_frames"] = state.video_grid.latent_frames
-                    meta["video_tokens"] = state.video_grid.tokens
-                    meta["audio_tokens"] = state.audio_grid.tokens
-                    meta["resolved_duration_seconds"] = round(state.settings.duration_seconds, 4)
-                    meta["actual_frame_duration_seconds"] = round(
-                        state.video_grid.num_frames / self.config.engine_config.frame_rate, 4
-                    )
-                    meta["requested_duration_seconds"] = settings.duration_seconds
-                    meta["has_image"] = bool(settings.image_path)
             finally:
                 if settings.image_path:
                     if remote_image_capture:
@@ -504,112 +470,61 @@ class DataWorker:
                         })
                     else:
                         end_image_encoding(request_id)
-            prepare_seconds = time.monotonic() - prepare_started
             self.last_progress = time.monotonic()
 
-            stage1_started = time.monotonic()
-            stage1_step_seconds = []
-            stage1_reused_steps = 0
             done = False
-            with trace_span("stage", "stage1_denoise", device=self.device, sync=True, reset_peak=True) as meta:
-                meta["video_tokens"] = state.video_grid.tokens
-                meta["audio_tokens"] = state.audio_grid.tokens
-                while not done:
-                    self._check_cancelled()
-                    self._drain_writes()
-                    step = state.step_index
-                    if should_forward_begin(request_id, state.stage, step):
-                        self.connection.send({
-                            "kind": "profile_event",
-                            "op": "begin",
-                            "request_id": request_id,
-                            "stage": state.stage,
-                            "step": step,
-                        })
-                    step_started = time.monotonic()
-                    done = self.replica.run_step(state)
-                    stage1_step_seconds.append(time.monotonic() - step_started)
-                    if state.step_reuse:
-                        stage1_reused_steps += 1
-                    if should_forward_end(request_id, state.stage, step):
-                        self.connection.send({
-                            "kind": "profile_event",
-                            "op": "end",
-                            "request_id": request_id,
-                            "stage": state.stage,
-                            "step": step,
-                        })
-                    self.last_progress = time.monotonic()
-                meta["steps"] = len(stage1_step_seconds)
-                meta["reused_steps"] = stage1_reused_steps
-            stage1_total_seconds = time.monotonic() - stage1_started
+            while not done:
+                self._check_cancelled()
+                self._drain_writes()
+                step = state.step_index
+                if should_forward_begin(request_id, state.stage, step):
+                    self.connection.send({
+                        "kind": "profile_event",
+                        "op": "begin",
+                        "request_id": request_id,
+                        "stage": state.stage,
+                        "step": step,
+                    })
+                done = self.replica.run_step(state)
+                if should_forward_end(request_id, state.stage, step):
+                    self.connection.send({
+                        "kind": "profile_event",
+                        "op": "end",
+                        "request_id": request_id,
+                        "stage": state.stage,
+                        "step": step,
+                    })
+                self.last_progress = time.monotonic()
 
-            refinement_setup_seconds = 0.0
-            stage2_step_seconds = []
-            stage2_total_seconds = 0.0
             if settings.higher_resolution:
                 self._check_cancelled()
                 self._drain_writes()
-                refine_setup_started = time.monotonic()
-                with span("refine/upsample"), trace_span(
-                    "stage", "refinement_setup", device=self.device, sync=True, reset_peak=True
-                ) as meta:
+                with span("refine/upsample"):
                     self.replica.begin_refinement(state)
-                    meta["refined_video_tokens"] = state.video_grid.tokens
-                refinement_setup_seconds = time.monotonic() - refine_setup_started
                 self.last_progress = time.monotonic()
-                stage2_started = time.monotonic()
                 done = False
-                with trace_span("stage", "stage2_denoise", device=self.device, sync=True, reset_peak=True) as meta:
-                    meta["video_tokens"] = state.video_grid.tokens
-                    while not done:
-                        self._check_cancelled()
-                        self._drain_writes()
-                        step_started = time.monotonic()
-                        done = self.replica.run_step(state)
-                        stage2_step_seconds.append(time.monotonic() - step_started)
-                        self.last_progress = time.monotonic()
-                    meta["steps"] = len(stage2_step_seconds)
-                stage2_total_seconds = time.monotonic() - stage2_started
+                while not done:
+                    self._check_cancelled()
+                    self._drain_writes()
+                    done = self.replica.run_step(state)
+                    self.last_progress = time.monotonic()
 
             self._check_cancelled()
-            decode_started = time.monotonic()
             payload = self.replica.decode_payload(state)
             del state
             state = None
 
-            with span("decode"), trace_span("stage", "decode", device=self.device, sync=True, reset_peak=True) as meta:
+            with span("decode"):
                 video, audio = self.replica.decode(payload)
-                meta["video_shape"] = list(video.shape)
-                meta["audio_shape"] = list(audio.shape)
             del payload
             payload = None
-            decode_seconds = time.monotonic() - decode_started
 
-            telemetry_peak = end_request(self.device)
             ready_event = None
             if self.device.type == "cuda" and self.d2h_stream is not None:
                 ready_event = torch.cuda.Event()
                 ready_event.record(torch.cuda.current_stream(self.device))
                 video.record_stream(self.d2h_stream)
                 audio.record_stream(self.d2h_stream)
-            gpu_free_monotonic = time.monotonic()
-            gpu_execution_seconds = round(gpu_free_monotonic - worker_started, 4)
-            peak_allocated_gb = (
-                round(torch.cuda.max_memory_allocated(self.device) / BYTES_PER_GB, 3)
-                if self.device.type == "cuda"
-                else None
-            )
-            peak_reserved_gb = (
-                round(torch.cuda.max_memory_reserved(self.device) / BYTES_PER_GB, 3)
-                if self.device.type == "cuda"
-                else None
-            )
-            if telemetry_peak:
-                if peak_allocated_gb is not None and telemetry_peak.get("peak_allocated_gb") is not None:
-                    peak_allocated_gb = max(peak_allocated_gb, telemetry_peak["peak_allocated_gb"])
-                if peak_reserved_gb is not None and telemetry_peak.get("peak_reserved_gb") is not None:
-                    peak_reserved_gb = max(peak_reserved_gb, telemetry_peak["peak_reserved_gb"])
             self.last_progress = time.monotonic()
 
             while self._inflight_writes >= PINNED_POOL_LIMIT:
@@ -636,30 +551,11 @@ class DataWorker:
                 "kind": "gpu_free",
                 "role": self.role,
                 "request_id": request_id,
-                "metrics": {
-                    "role": self.role,
-                    "device": str(self.device),
-                    "worker_started_monotonic": worker_started,
-                    "gpu_free_monotonic": gpu_free_monotonic,
-                    "prepare_seconds": round(prepare_seconds, 4),
-                    "stage1_total_seconds": round(stage1_total_seconds, 4),
-                    "stage1_step_seconds": [round(t, 4) for t in stage1_step_seconds],
-                    "stage1_reused_steps": stage1_reused_steps,
-                    "refinement_setup_seconds": round(refinement_setup_seconds, 4),
-                    "stage2_total_seconds": round(stage2_total_seconds, 4),
-                    "stage2_step_seconds": [round(t, 4) for t in stage2_step_seconds],
-                    "decode_seconds": round(decode_seconds, 4),
-                    "gpu_execution_seconds": gpu_execution_seconds,
-                    "peak_allocated_gb": peak_allocated_gb,
-                    "peak_reserved_gb": peak_reserved_gb,
-                    "peak_stage": telemetry_peak.get("peak_stage"),
-                },
             })
         except _RequestCancelled:
             logger.info(f"Request {request_id} cancelled on {self.role}")
             state = None
             payload = None
-            end_request(self.device)
             release_lane(0, request_id, close_capture=True)
             if PROFILING_ENABLED and not self.config.is_capture_owner:
                 self.connection.send({"kind": "profile_event", "op": "finish", "request_id": request_id})
@@ -676,7 +572,6 @@ class DataWorker:
             error.__traceback__ = None
             state = None
             payload = None
-            end_request(self.device)
             release_lane(0, request_id, close_capture=True)
             if PROFILING_ENABLED and not self.config.is_capture_owner:
                 self.connection.send({"kind": "profile_event", "op": "finish", "request_id": request_id})

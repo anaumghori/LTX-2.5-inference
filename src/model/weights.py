@@ -90,57 +90,6 @@ def build_component_config(cls, folder, name, filename="config.json", key_map=No
     return cls(**values)
 
 
-def safetensors_state_dict(folder):
-    """Load every safetensors shard in a folder into one weight map"""
-    folder = Path(folder)
-    files = sorted(folder.glob("*.safetensors"))
-    if not files:
-        raise ValueError(f"No .safetensors files found in {folder}")
-    state = {}
-    for file in files:
-        logger.debug(f"Loading weights file {file} ({file.stat().st_size / 1e9:.2f} GB)")
-        state.update(load_file(str(file), device="cpu"))
-    logger.debug(f"Loaded {len(state)} tensors from {folder}")
-    return state
-
-
-def safetensors_subset(folder, keys, name):
-    folder = Path(folder)
-    files = sorted(folder.glob("*.safetensors"))
-    if not files:
-        raise ValueError(f"No .safetensors files found in {folder}")
-    state = {}
-    stored = 0
-    for file in files:
-        with safe_open(str(file), framework="pt", device="cpu") as handle:
-            for key in handle.keys():
-                stored += 1
-                if key in keys:
-                    state[key] = handle.get_tensor(key)
-    logger.debug(
-        f"{name}: read {len(state)} of {stored} stored tensors from {folder}, "
-        f"the rest belongs to the other half"
-    )
-    return state
-
-
-def strict_load(module, state, name):
-    """Load weights into a module and fail loudly on any mismatch.
-
-    Every missing or unexpected key is an error, because a checkpoint that does not
-    line up with the architecture would otherwise run with untrained layers.
-    """
-    missing, unexpected = module.load_state_dict(state, strict=False)
-    if missing or unexpected:
-        logger.error(f"Weight load mismatch for {name}: missing={len(missing)} unexpected={len(unexpected)}")
-        for key in list(missing)[:20]:
-            logger.error(f"  missing: {key}")
-        for key in list(unexpected)[:20]:
-            logger.error(f"  unexpected: {key}")
-        raise ValueError(f"Weight mapping failed for {name}: missing={len(missing)} unexpected={len(unexpected)}")
-    logger.debug(f"Weights loaded for {name}: {len(state)} tensors")
-
-
 def load_safetensors_streaming(module, folder, name, *, keys=None, skip_prefixes=()):
     """Stream safetensors shards directly into an already-allocated module without a full CPU dict."""
     folder = Path(folder)
@@ -265,7 +214,7 @@ def load_model_configs(engine_config=None, checkpoint_dir=None):
     return model_config, checkpoint_dir
 
 
-def load_stage2_adapters(checkpoint_dir, engine_config=None):
+def load_stage2_adapters(checkpoint_dir):
     """Parse the stage-2 LoRA file into its transformer and connector halves unconditionally."""
     lora_files = sorted(Path(checkpoint_dir).glob("*lora*.safetensors"))
     if not lora_files:

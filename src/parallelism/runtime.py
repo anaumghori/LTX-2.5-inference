@@ -26,10 +26,8 @@ from src.model.pipeline import (
 )
 from src.model.scheduler import FlowMatchEulerScheduler
 from src.model.transformer import PassConditioning
-from src.model.video_vae import TEMPORAL_TILE_LATENT_FRAMES
 from src.parallelism.plan import has_guidance_passes, stage2_settings, step_passes, uses_text_guidance
 from src.profiling import begin_step
-from src.telemetry import record_snapshot, trace_span
 
 logger = get_logger(__name__)
 
@@ -52,7 +50,7 @@ class ExecutionState:
     step_index: int
     cache: Optional[ResidualCache]
     rotary_emb: object
-    ref_mask: Optional[torch.Tensor]
+    ref_token_mask: Optional[torch.Tensor]
     video_grid: object
     audio_grid: object
 
@@ -137,107 +135,105 @@ class ExecutionRuntime:
         audio_grid = self.geometry.audio_grid(num_frames)
         prompt_tokens = settings.max_sequence_length
 
-        with trace_span("init", "compile_warmup", device=self.device, sync=True, reset_peak=True) as meta:
-            graphs_warmed = 0
-            for stage in (0, 1):
-                if stage == 1 and not self.lora_installed:
-                    continue
-                video_grid = base_video_grid.refined() if stage == 1 else base_video_grid
-                rotary_emb = self._rotary(video_grid, audio_grid)
-                s_settings = stage2_settings(settings) if stage == 1 else settings
-                has_stg, has_modality = has_guidance_passes(s_settings)
-                pass_specs = [("cfg", 2 if uses_text_guidance(s_settings) else 1, False, ())]
-                if has_modality:
-                    pass_specs.append(("modality", 1, True, ()))
-                if has_stg:
-                    pass_specs.append(("stg", 1, False, tuple(s_settings.stg_blocks)))
-                backend = "stage1" if stage == 0 else "stage2"
-                lora_ctx = lora_strength(s_settings.stage2_lora_strength) if stage == 1 else lora_strength(0.0)
-                with stage_backends(backend), lora_ctx:
-                    for per_token_timestep in (False, True):
-                        temb_len = video_grid.tokens if per_token_timestep else 1
-                        for pass_name, batch_size, isolate_modalities, perturb_blocks in pass_specs:
-                            hidden_states = torch.zeros(
-                                (batch_size, video_grid.tokens, video_dim),
+        for stage in (0, 1):
+            if stage == 1 and not self.lora_installed:
+                continue
+            video_grid = base_video_grid.refined() if stage == 1 else base_video_grid
+            rotary_emb = self._rotary(video_grid, audio_grid)
+            s_settings = stage2_settings(settings) if stage == 1 else settings
+            has_stg, has_modality = has_guidance_passes(s_settings)
+            pass_specs = [("cfg", 2 if uses_text_guidance(s_settings) else 1, False, ())]
+            if has_modality:
+                pass_specs.append(("modality", 1, True, ()))
+            if has_stg:
+                pass_specs.append(("stg", 1, False, tuple(s_settings.stg_blocks)))
+            backend = "stage1" if stage == 0 else "stage2"
+            lora_ctx = lora_strength(s_settings.stage2_lora_strength) if stage == 1 else lora_strength(0.0)
+            with stage_backends(backend), lora_ctx:
+                for has_ref_frame in (False, True):
+                    temb_len = 2 if has_ref_frame else 1
+                    ref_token_mask = self._ref_token_mask(video_grid) if has_ref_frame else None
+                    for pass_name, batch_size, isolate_modalities, perturb_blocks in pass_specs:
+                        hidden_states = torch.zeros(
+                            (batch_size, video_grid.tokens, video_dim),
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
+                        audio_hidden_states = torch.zeros(
+                            (batch_size, audio_grid.tokens, audio_dim),
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
+                        conditioning = PassConditioning(
+                            temb=torch.zeros(
+                                (batch_size, temb_len, video_mod * video_dim),
                                 device=self.device,
                                 dtype=self.dtype,
-                            )
-                            audio_hidden_states = torch.zeros(
-                                (batch_size, audio_grid.tokens, audio_dim),
+                            ),
+                            temb_audio=torch.zeros(
+                                (batch_size, 1, audio_mod * audio_dim),
                                 device=self.device,
                                 dtype=self.dtype,
-                            )
-                            conditioning = PassConditioning(
-                                temb=torch.zeros(
-                                    (batch_size, temb_len, video_mod * video_dim),
-                                    device=self.device,
-                                    dtype=self.dtype,
-                                ),
-                                temb_audio=torch.zeros(
-                                    (batch_size, 1, audio_mod * audio_dim),
-                                    device=self.device,
-                                    dtype=self.dtype,
-                                ),
-                                embedded_timestep=torch.zeros(
-                                    (batch_size, temb_len, video_dim),
-                                    device=self.device,
-                                    dtype=self.dtype,
-                                ),
-                                audio_embedded_timestep=torch.zeros(
-                                    (batch_size, 1, audio_dim),
-                                    device=self.device,
-                                    dtype=self.dtype,
-                                ),
-                                temb_prompt=(
-                                    torch.zeros((batch_size, 1, 2 * video_dim), device=self.device, dtype=self.dtype)
-                                    if has_prompt_mod
-                                    else None
-                                ),
-                                temb_prompt_audio=(
-                                    torch.zeros((batch_size, 1, 2 * audio_dim), device=self.device, dtype=self.dtype)
-                                    if has_prompt_mod
-                                    else None
-                                ),
-                                temb_ca_scale_shift=torch.zeros(
-                                    (batch_size, 1, 4 * video_dim), device=self.device, dtype=self.dtype
-                                ),
-                                temb_ca_audio_scale_shift=torch.zeros(
-                                    (batch_size, 1, 4 * audio_dim), device=self.device, dtype=self.dtype
-                                ),
-                                temb_ca_gate=torch.zeros(
-                                    (batch_size, 1, video_dim), device=self.device, dtype=self.dtype
-                                ),
-                                temb_ca_audio_gate=torch.zeros(
-                                    (batch_size, 1, audio_dim), device=self.device, dtype=self.dtype
-                                ),
-                                encoder_hidden_states=torch.zeros(
-                                    (batch_size, prompt_tokens, config.cross_attention_dim),
-                                    device=self.device,
-                                    dtype=self.dtype,
-                                ),
-                                audio_encoder_hidden_states=torch.zeros(
-                                    (batch_size, prompt_tokens, config.audio_cross_attention_dim),
-                                    device=self.device,
-                                    dtype=self.dtype,
-                                ),
-                                encoder_attention_mask=None,
-                                audio_encoder_attention_mask=None,
-                            )
-                            self.transformer.run_blocks(
-                                hidden_states,
-                                audio_hidden_states,
-                                lo=lo,
-                                hi=hi,
-                                conditioning=conditioning,
-                                rotary_emb=rotary_emb,
-                                pass_name=pass_name,
-                                step_index=0,
-                                stage=stage,
-                                perturb_blocks=perturb_blocks,
-                                isolate_modalities=isolate_modalities,
-                            )
-                            graphs_warmed += 1
-            meta["graphs_warmed"] = graphs_warmed
+                            ),
+                            embedded_timestep=torch.zeros(
+                                (batch_size, temb_len, video_dim),
+                                device=self.device,
+                                dtype=self.dtype,
+                            ),
+                            audio_embedded_timestep=torch.zeros(
+                                (batch_size, 1, audio_dim),
+                                device=self.device,
+                                dtype=self.dtype,
+                            ),
+                            temb_prompt=(
+                                torch.zeros((batch_size, 1, 2 * video_dim), device=self.device, dtype=self.dtype)
+                                if has_prompt_mod
+                                else None
+                            ),
+                            temb_prompt_audio=(
+                                torch.zeros((batch_size, 1, 2 * audio_dim), device=self.device, dtype=self.dtype)
+                                if has_prompt_mod
+                                else None
+                            ),
+                            temb_ca_scale_shift=torch.zeros(
+                                (batch_size, 1, 4 * video_dim), device=self.device, dtype=self.dtype
+                            ),
+                            temb_ca_audio_scale_shift=torch.zeros(
+                                (batch_size, 1, 4 * audio_dim), device=self.device, dtype=self.dtype
+                            ),
+                            temb_ca_gate=torch.zeros(
+                                (batch_size, 1, video_dim), device=self.device, dtype=self.dtype
+                            ),
+                            temb_ca_audio_gate=torch.zeros(
+                                (batch_size, 1, audio_dim), device=self.device, dtype=self.dtype
+                            ),
+                            encoder_hidden_states=torch.zeros(
+                                (batch_size, prompt_tokens, config.cross_attention_dim),
+                                device=self.device,
+                                dtype=self.dtype,
+                            ),
+                            audio_encoder_hidden_states=torch.zeros(
+                                (batch_size, prompt_tokens, config.audio_cross_attention_dim),
+                                device=self.device,
+                                dtype=self.dtype,
+                            ),
+                            encoder_attention_mask=None,
+                            audio_encoder_attention_mask=None,
+                        )
+                        self.transformer.run_blocks(
+                            hidden_states,
+                            audio_hidden_states,
+                            lo=lo,
+                            hi=hi,
+                            conditioning=conditioning,
+                            rotary_emb=rotary_emb,
+                            pass_name=pass_name,
+                            step_index=0,
+                            stage=stage,
+                            perturb_blocks=perturb_blocks,
+                            isolate_modalities=isolate_modalities,
+                            ref_token_mask=ref_token_mask,
+                        )
 
     def _check_crop_size(self, settings):
         if settings.height % 32 != 0 or settings.width % 32 != 0:
@@ -339,6 +335,17 @@ class ExecutionRuntime:
         state.latents = video.to(device=self.device, dtype=torch.float32)
         state.audio_latents = audio.to(device=self.device, dtype=torch.float32)
 
+    def _ref_token_mask(self, video_grid):
+        mask = torch.zeros((1, video_grid.tokens, 1), device=self.device, dtype=torch.bool)
+        mask[:, : video_grid.tokens_per_frame, :] = True
+        return mask
+
+    @staticmethod
+    def _video_timestep(timestep, image_strength, has_ref_frame):
+        if not has_ref_frame:
+            return timestep
+        return torch.stack((timestep * (1 - image_strength), timestep), dim=-1)
+
     def _blocks(
         self,
         state,
@@ -370,6 +377,7 @@ class ExecutionRuntime:
             captured_states=captured_states,
             perturb_blocks=state.stage_settings.stg_blocks if plan.name == "stg" else (),
             isolate_modalities=plan.isolates_modalities,
+            ref_token_mask=state.ref_token_mask,
         )
 
     @torch.no_grad()
@@ -399,10 +407,7 @@ class ExecutionRuntime:
         """Predict a request's duration from its projected prompts using the resident duration head."""
         if self.duration_head is None:
             raise RuntimeError("Duration head is not loaded on this device.")
-        with trace_span("stage", "duration_head_forward", device=self.device, sync=True, reset_peak=True) as meta:
-            predicted = float(self.duration_head(video_tokens[:1], audio_tokens[:1]).item())
-            meta["predicted_seconds"] = round(predicted, 4)
-        return predicted
+        return float(self.duration_head(video_tokens[:1], audio_tokens[:1]).item())
 
     @torch.no_grad()
     def prepare_prompts(
@@ -428,34 +433,19 @@ class ExecutionRuntime:
         )
         need_pos_encode = pos_cached is None
         need_neg_encode = text_guidance and neg_cached is None
-        record_snapshot(
-            "stage",
-            "prompt_cache_status",
-            device=self.device,
-            sync=False,
-            extra={
-                "pos_cache_hit": not need_pos_encode,
-                "neg_cache_hit": (not need_neg_encode) if text_guidance else None,
-                "text_guidance": text_guidance,
-            },
-        )
         raw_pos_embeds = raw_pos_mask = None
         raw_neg_embeds = raw_neg_mask = None
         if need_pos_encode or need_neg_encode:
             scope = text_encoder_stager.on_device() if text_encoder_stager is not None else contextlib.nullcontext()
             with scope:
-                with trace_span("stage", "text_encoder_forward", device=self.device, sync=True, reset_peak=True) as meta:
-                    if need_pos_encode:
-                        raw_pos_embeds, raw_pos_mask = self.encode_text(
-                            tokenizer, text_encoder, settings.prompt, settings.max_sequence_length
-                        )
-                    if need_neg_encode:
-                        raw_neg_embeds, raw_neg_mask = self.encode_text(
-                            tokenizer, text_encoder, settings.negative_prompt, settings.max_sequence_length
-                        )
-                    meta["pos_encoded"] = need_pos_encode
-                    meta["neg_encoded"] = need_neg_encode
-                    meta["prompts_encoded"] = int(need_pos_encode) + int(need_neg_encode)
+                if need_pos_encode:
+                    raw_pos_embeds, raw_pos_mask = self.encode_text(
+                        tokenizer, text_encoder, settings.prompt, settings.max_sequence_length
+                    )
+                if need_neg_encode:
+                    raw_neg_embeds, raw_neg_mask = self.encode_text(
+                        tokenizer, text_encoder, settings.negative_prompt, settings.max_sequence_length
+                    )
         if pos_cached is not None:
             pos_video = pos_cached.stage1_video
             pos_audio = pos_cached.stage1_audio
@@ -464,20 +454,17 @@ class ExecutionRuntime:
             s2_audio = pos_cached.stage2_audio
             s2_mask = pos_cached.stage2_mask
         else:
-            with trace_span("stage", "connectors_forward", device=self.device, sync=True, reset_peak=True) as meta:
-                with lora_strength(0.0):
-                    pos_video, pos_audio, pos_mask = connectors(
+            with lora_strength(0.0):
+                pos_video, pos_audio, pos_mask = connectors(
+                    raw_pos_embeds, raw_pos_mask, padding_side="left"
+                )
+            if settings.higher_resolution:
+                with lora_strength(settings.stage2_lora_strength):
+                    s2_video, s2_audio, s2_mask = connectors(
                         raw_pos_embeds, raw_pos_mask, padding_side="left"
                     )
-                if settings.higher_resolution:
-                    with lora_strength(settings.stage2_lora_strength):
-                        s2_video, s2_audio, s2_mask = connectors(
-                            raw_pos_embeds, raw_pos_mask, padding_side="left"
-                        )
-                    meta["runs"] = 2
-                else:
-                    s2_video = s2_audio = s2_mask = None
-                    meta["runs"] = 1
+            else:
+                s2_video = s2_audio = s2_mask = None
             del raw_pos_embeds, raw_pos_mask
             prompt_cache.put_positive(
                 settings.prompt,
@@ -496,12 +483,10 @@ class ExecutionRuntime:
             if neg_cached is not None:
                 neg_video, neg_audio, neg_mask = neg_cached
             else:
-                with trace_span("stage", "connectors_forward", device=self.device, sync=True, reset_peak=True) as meta:
-                    with lora_strength(0.0):
-                        neg_video, neg_audio, neg_mask = connectors(
-                            raw_neg_embeds, raw_neg_mask, padding_side="left"
-                        )
-                    meta["runs"] = 1
+                with lora_strength(0.0):
+                    neg_video, neg_audio, neg_mask = connectors(
+                        raw_neg_embeds, raw_neg_mask, padding_side="left"
+                    )
                 del raw_neg_embeds, raw_neg_mask
                 prompt_cache.put_negative(
                     settings.negative_prompt, settings.max_sequence_length, neg_video, neg_audio, neg_mask
@@ -514,10 +499,8 @@ class ExecutionRuntime:
         else:
             video_prompt, audio_prompt, connector_mask = pos_video, pos_audio, pos_mask
         requested = settings.duration_seconds
-        predicted_raw = None
         if requested is None:
             requested = self.predict_duration(pos_video, pos_audio)
-            predicted_raw = requested
             logger.debug(f"Predicted duration {requested:.2f}s")
         try:
             requested = float(requested)
@@ -531,30 +514,17 @@ class ExecutionRuntime:
                 f"using {clamped:.2f}s"
             )
             requested = clamped
-        record_snapshot(
-            "duration",
-            "duration_resolved",
-            device=self.device,
-            sync=False,
-            extra={
-                "requested_seconds": settings.duration_seconds,
-                "used_duration_head": settings.duration_seconds is None,
-                "predicted_seconds": round(predicted_raw, 4) if predicted_raw is not None else None,
-                "clamped_seconds": round(requested, 4),
-            },
-        )
-        with trace_span("stage", "prompt_projection", device=self.device, sync=True, reset_peak=True):
-            with lora_strength(0.0):
-                video_prompt, audio_prompt = self.transformer.project_prompts(video_prompt, audio_prompt)
-            if text_guidance:
-                pos_video = video_prompt[1:].clone()
-                pos_audio = audio_prompt[1:].clone()
-            else:
-                pos_video = video_prompt
-                pos_audio = audio_prompt
-            if settings.higher_resolution:
-                with lora_strength(settings.stage2_lora_strength):
-                    s2_video, s2_audio = self.transformer.project_prompts(s2_video, s2_audio)
+        with lora_strength(0.0):
+            video_prompt, audio_prompt = self.transformer.project_prompts(video_prompt, audio_prompt)
+        if text_guidance:
+            pos_video = video_prompt[1:].clone()
+            pos_audio = audio_prompt[1:].clone()
+        else:
+            pos_video = video_prompt
+            pos_audio = audio_prompt
+        if settings.higher_resolution:
+            with lora_strength(settings.stage2_lora_strength):
+                s2_video, s2_audio = self.transformer.project_prompts(s2_video, s2_audio)
         return PreparedPrompts(
             stage1_video=video_prompt,
             stage1_audio=audio_prompt,
@@ -590,12 +560,8 @@ class ExecutionRuntime:
             del latents
             return pack_video_latents(normalized[:, :, :1], patch_size, patch_size_t).squeeze(0)
 
-        with trace_span("stage", "image_reference_encode", device=self.device, sync=True, reset_peak=True) as meta:
-            meta["coarse_resolution"] = [height, width]
-            meta["refined_resolution"] = [height * 2, width * 2] if include_refined else None
-            meta["image_path"] = str(image_path)
-            coarse_tokens = encode_size(height, width)
-            refined_tokens = encode_size(height * 2, width * 2) if include_refined else None
+        coarse_tokens = encode_size(height, width)
+        refined_tokens = encode_size(height * 2, width * 2) if include_refined else None
         return coarse_tokens, refined_tokens
 
     @torch.no_grad()
@@ -628,12 +594,9 @@ class ExecutionRuntime:
             vae.latents_std,
             vae.config.scaling_factor,
         )
-        with trace_span("stage", "latent_upsampler_forward", device=self.device, sync=True, reset_peak=True) as meta:
-            upsampler_dtype = next(upsampler.parameters()).dtype
-            with cudnn_deterministic_lock:
-                upsampled = upsampler(stage1_video.to(upsampler_dtype))
-            meta["input_shape"] = list(stage1_video.shape)
-            meta["output_shape"] = list(upsampled.shape)
+        upsampler_dtype = next(upsampler.parameters()).dtype
+        with cudnn_deterministic_lock:
+            upsampled = upsampler(stage1_video.to(upsampler_dtype))
         del stage1_video
         refined = coarse_grid.refined()
         stage2_video = normalize_video_latents(
@@ -681,32 +644,23 @@ class ExecutionRuntime:
         )
         generator = torch.Generator(device=self.device).manual_seed(payload.seed)
         vae_dtype = next(vae.parameters()).dtype
-        with trace_span("stage", "video_vae_decode", device=self.device, sync=True, reset_peak=True) as meta:
-            meta["latent_shape"] = list(latents.shape)
-            meta["tiled"] = bool(latents.shape[2] > TEMPORAL_TILE_LATENT_FRAMES)
-            video = vae.decode(latents.to(vae_dtype), generator=generator)
-            meta["output_shape"] = list(video.shape)
+        video = vae.decode(latents.to(vae_dtype), generator=generator)
         del latents
-        with trace_span("stage", "audio_vae_decode", device=self.device, sync=True, reset_peak=True) as meta:
-            meta["audio_latent_shape"] = list(audio_latents.shape)
-            generated_mel = audio_vae.decode(
-                audio_latents.to(next(audio_vae.parameters()).dtype)
-            )
-            meta["mel_shape"] = list(generated_mel.shape)
+        generated_mel = audio_vae.decode(
+            audio_latents.to(next(audio_vae.parameters()).dtype)
+        )
         del audio_latents
-        with trace_span("stage", "vocoder_decode", device=self.device, sync=True, reset_peak=True) as meta:
-            with cudnn_deterministic_lock:
-                previous_cudnn_deterministic = torch.backends.cudnn.deterministic
-                previous_cudnn_benchmark = torch.backends.cudnn.benchmark
-                if self.device.type == "cuda":
-                    torch.backends.cudnn.deterministic = True
-                    # Variable audio lengths would otherwise trigger repetitive cuDNN autotuning.
-                    torch.backends.cudnn.benchmark = False
-                try:
-                    audio = vocoder(generated_mel.to(next(vocoder.parameters()).dtype))
-                finally:
-                    torch.backends.cudnn.deterministic = previous_cudnn_deterministic
-                    torch.backends.cudnn.benchmark = previous_cudnn_benchmark
-            meta["waveform_shape"] = list(audio.shape)
+        with cudnn_deterministic_lock:
+            previous_cudnn_deterministic = torch.backends.cudnn.deterministic
+            previous_cudnn_benchmark = torch.backends.cudnn.benchmark
+            if self.device.type == "cuda":
+                torch.backends.cudnn.deterministic = True
+                # Variable audio lengths would otherwise trigger repetitive cuDNN autotuning.
+                torch.backends.cudnn.benchmark = False
+            try:
+                audio = vocoder(generated_mel.to(next(vocoder.parameters()).dtype))
+            finally:
+                torch.backends.cudnn.deterministic = previous_cudnn_deterministic
+                torch.backends.cudnn.benchmark = previous_cudnn_benchmark
         del generated_mel
         return video, audio

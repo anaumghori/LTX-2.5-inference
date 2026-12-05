@@ -191,15 +191,13 @@ def step_passes(settings, plan):
                 start_block=0,
                 captures=False,
                 isolates_modalities=True,
-                cached=plan.cache_start > 0,
+                cached=False,
             )
         )
     return tuple(passes)
 
 
-def stg_pass_after_decision(passes, plan, reuse) -> Optional[PassPlan]:
-    """The mid-stack (STG) pass to run, now that the CFG pass has made the cache decision."""
-    template = next((candidate for candidate in passes if candidate.name == "stg"), None)
-    if template is None:
+def stg_pass_after_decision(passes, reuse) -> Optional[PassPlan]:
+    if reuse:
         return None
-    return dataclasses.replace(template, start_block=0 if reuse else plan.stg_start)
+    return next((candidate for candidate in passes if candidate.name == "stg"), None)

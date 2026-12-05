@@ -40,7 +40,6 @@ from src.profiling import (
     set_role,
     span,
 )
-from src.telemetry import configure_worker, record_snapshot, request_scope
 
 logger = get_logger(__name__)
 
@@ -350,13 +349,10 @@ class _Worker:
 
     def _load_half(self, loader):
         """Verify the attention kernels, read the model configs, and load this GPU's share."""
-        configure_worker(self.role, self.device)
-        record_snapshot("init", "before_model_load", device=self.device, sync=True)
-        load_started = time.monotonic()
         verification = verify_attention_backends(self.device)
         if verification["verified"]:
             logger.info(
-                f"Attention: {verification['kernel']} {verification['version']} for stage-2 video "
+                f"Attention: {verification['kernel']} {verification['version']} for video "
                 f"self-attention on {verification['device']}, SDPA on every other path"
             )
         else:
@@ -374,16 +370,6 @@ class _Worker:
         half.warmup_compiled_blocks()
         release_device_memory(self.device)
         snapshot = device_memory(self.device)
-        record_snapshot(
-            "init",
-            "after_model_load",
-            device=self.device,
-            sync=True,
-            extra={
-                "load_seconds": round(time.monotonic() - load_started, 3),
-                "attention": verification,
-            },
-        )
         logger.debug(
             f"The {self.role} half holds its share of the model on {self.device}: "
             f"{snapshot.get('allocated_gb')} GB in use, {snapshot.get('free_gb')} GB free"
@@ -409,13 +395,12 @@ class _Worker:
             for lane in self._ordered_lanes():
                 if not self.running:
                     break
-                with request_scope(lane.request_id or None):
-                    if self._advance(lane):
+                if self._advance(lane):
+                    progressed = True
+                    if self._drain_recvs():
                         progressed = True
-                        if self._drain_recvs():
-                            progressed = True
-                        self._before_lanes()
-                    self._reap(lane)
+                    self._before_lanes()
+                self._reap(lane)
             if progressed or self._has_background_work():
                 self.last_progress = time.monotonic()
             if not progressed:
@@ -448,9 +433,6 @@ class _Worker:
         if lane is None or lane.request_id != request_id:
             return
         if lane.state == "idle":
-            return
-        if lane.state == "done":
-            self._release(lane)
             return
         if lane.state == "aborting":
             return
@@ -656,7 +638,7 @@ class FrontWorker(_Worker):
                 self._release(lane, close_capture=not message.get("decoding", False))
 
     def _advance(self, lane):
-        if lane.state in ("idle", "done", "waiting_start"):
+        if lane.state in ("idle", "waiting_start"):
             return False
         if lane.state == "aborting":
             return self._advance_abort(lane)
@@ -705,7 +687,6 @@ class FrontWorker(_Worker):
             [video, audio],
             stage=lane.half.stage,
             step=lane.half.step_index,
-            steps_total=len(lane.half.timesteps),
         )
         logger.debug(f"Request {lane.request_id}: sent stage {lane.half.stage + 1} state")
 
@@ -744,7 +725,6 @@ class FrontWorker(_Worker):
             video_width=payload[0].shape[2],
             audio_tokens=payload[1].shape[1],
             audio_width=payload[1].shape[2],
-            steps_total=len(lane.half.timesteps),
         )
         logger.debug(
             f"Request {lane.request_id}: sent {plan.describe()} at step "
@@ -889,7 +869,7 @@ class BackWorker(_Worker):
                 stream = self.decode_stream
                 scope = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
                 try:
-                    with request_scope(job.request), scope:
+                    with scope:
                         # Both waits belong to the decode stream: the denoise stream produced the
                         # latents this job decodes, and the main stream may still be busy with the
                         # next request when the yield event was recorded.
@@ -943,7 +923,7 @@ class BackWorker(_Worker):
             if job is None:
                 return
             try:
-                with request_scope(job.request), span("write"):
+                with span("write"):
                     files = write_media_files(
                         self.config.results_dir,
                         job.request,
@@ -1023,7 +1003,7 @@ class BackWorker(_Worker):
         return sorted(self.lanes.values(), key=lambda lane: (self._lane_priority(lane), lane.index))
 
     def _before_lanes(self):
-        active = sum(1 for lane in self.lanes.values() if lane.state not in ("idle", "done"))
+        active = sum(1 for lane in self.lanes.values() if lane.state != "idle")
         with self._decode_cond:
             self._active_denoise_lanes = active
             should_wake = (
@@ -1050,7 +1030,7 @@ class BackWorker(_Worker):
         super()._check_wait_timeout()
 
     def _advance(self, lane):
-        if lane.state in ("idle", "done", "waiting_frames"):
+        if lane.state in ("idle", "waiting_frames"):
             return False
         if lane.state == "aborting":
             return self._advance_abort(lane)
@@ -1118,7 +1098,6 @@ class BackWorker(_Worker):
                 [video, audio],
                 stage=lane.half.stage,
                 step=finished_step,
-                steps_total=len(lane.half.timesteps),
             )
             self.back.begin_step(lane.half)
             return True
@@ -1131,7 +1110,6 @@ class BackWorker(_Worker):
                 [video, audio],
                 stage=1,
                 step=0,
-                steps_total=len(lane.half.timesteps),
             )
             return True
         self._start_decode(lane)

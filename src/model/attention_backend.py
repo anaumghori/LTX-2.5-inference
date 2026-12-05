@@ -90,7 +90,7 @@ def stage_backends(stage):
 def resolve_backend(role):
     """The backend a role runs on, given the stage the denoising loop is in."""
     if role == VIDEO_SELF:
-        return SAGE if _stage == "stage2" else SDPA
+        return SAGE
     if role == VIDEO_TEXT:
         return CUDNN
     return SDPA
@@ -161,7 +161,7 @@ def sage_kernel():
         module = importlib.import_module(SAGE_MODULE)
     except ImportError as exc:
         raise RuntimeError(
-            f"{SAGE_MODULE} is not importable and stage-2 video self-attention has no "
+            f"{SAGE_MODULE} is not importable and video self-attention has no "
             f"fallback. Run `{PREPARE_COMMAND}` from the project root.\n{exc}"
         ) from exc
     kernel = getattr(module, SAGE_KERNEL, None)
@@ -176,7 +176,7 @@ def sage_kernel():
 
 def verify_attention_backends(device):
     """Prove the pinned kernels run on this device, before any weights are loaded.
-    Neither stage-2 video self-attention nor video-to-text attention has a fallback.
+    Neither video self-attention nor video-to-text attention has a fallback.
     """
     device = torch.device(device)
     if device.type != "cuda":

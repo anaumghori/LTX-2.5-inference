@@ -147,48 +147,50 @@ def copy_decoded_to_host(video, audio, stream, pinned_pool, *, ready_event=None)
     return arrays[0], arrays[1], buffers[0], buffers[1]
 
 
-def write_media_files(results_dir, request_id, output_name, video_frames, audio_samples, frame_rate, audio_sample_rate):
-    """Write MP4 and WAV files atomically through temporary partial paths."""
+def write_video_file(results_dir, request_id, output_name, video_frames, audio_samples, frame_rate, audio_sample_rate):
+    """Mux encoded video and AAC audio atomically into one MP4 file."""
     results_path = Path(results_dir)
     video_path = results_path / output_name
-    audio_path = video_path.with_suffix(".wav")
     temporary_video_path = video_path.with_name(f".{video_path.stem}.partial{video_path.suffix}")
-    temporary_audio_path = audio_path.with_name(f".{audio_path.stem}.partial{audio_path.suffix}")
+    temporary_audio_path = video_path.with_name(f".{video_path.stem}.partial.wav")
     results_path.mkdir(parents=True, exist_ok=True)
-    if video_path.exists() or audio_path.exists():
+    if video_path.exists():
         raise FileExistsError(f"Request {request_id} output already exists in {results_path}.")
     frames = int(video_frames.shape[0])
     duration_seconds = frames / frame_rate
-    video_published = False
-    audio_published = False
+    # Audio latent framing can slightly overshoot video duration; trim only trailing excess so
+    # video and audio end together without freezing the last frame or truncating video.
+    target_samples = round(duration_seconds * audio_sample_rate)
+    if audio_samples.shape[1] > target_samples:
+        audio_samples = audio_samples[:, :target_samples]
     try:
-        with imageio.get_writer(str(temporary_video_path), fps=frame_rate) as writer:
-            for frame in video_frames:
-                writer.append_data(frame)
         with wave.open(str(temporary_audio_path), "wb") as wav_file:
             wav_file.setnchannels(audio_samples.shape[0])
             wav_file.setsampwidth(2)
             wav_file.setframerate(audio_sample_rate)
             wav_file.writeframes(audio_samples.T.tobytes())
+        with imageio.get_writer(
+            str(temporary_video_path),
+            fps=frame_rate,
+            audio_path=str(temporary_audio_path),
+            audio_codec="aac",
+            output_params=["-b:a", "192k", "-movflags", "+faststart"],
+        ) as writer:
+            for frame in video_frames:
+                writer.append_data(frame)
+        if not temporary_video_path.is_file() or temporary_video_path.stat().st_size == 0:
+            raise RuntimeError(f"Request {request_id} produced an empty output video file.")
         temporary_video_path.replace(video_path)
-        video_published = True
-        temporary_audio_path.replace(audio_path)
-        audio_published = True
-    except Exception:
+    except BaseException:
         temporary_video_path.unlink(missing_ok=True)
-        temporary_audio_path.unlink(missing_ok=True)
-        if video_published:
-            video_path.unlink(missing_ok=True)
-        if audio_published:
-            audio_path.unlink(missing_ok=True)
         raise
+    finally:
+        temporary_audio_path.unlink(missing_ok=True)
     logger.debug(
-        f"Request {request_id} wrote {video_path.name} with {frames} frames "
-        f"({duration_seconds:.2f}s) and {audio_path.name}"
+        f"Request {request_id} wrote muxed {video_path.name} with {frames} frames ({duration_seconds:.2f}s)"
     )
     return {
         "video": str(video_path),
-        "audio": str(audio_path),
         "frames": frames,
         "duration_seconds": duration_seconds,
     }

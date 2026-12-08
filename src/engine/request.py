@@ -13,9 +13,8 @@ class GenerationRequest:
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """The files one completed request produced."""
+    """The output video file one completed request produced."""
     request_id: int
     video_path: Path
-    audio_path: Path
     frames: int
     duration_seconds: float

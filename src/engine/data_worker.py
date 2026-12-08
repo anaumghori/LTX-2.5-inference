@@ -10,7 +10,7 @@ import torch
 
 from src.config import EngineConfig
 from src.device_memory import device_memory, release_device_memory
-from src.engine.media import PINNED_POOL_LIMIT, PinnedOutputPool, WriteJob, copy_decoded_to_host, write_media_files
+from src.engine.media import PINNED_POOL_LIMIT, PinnedOutputPool, WriteJob, copy_decoded_to_host, write_video_file
 from src.engine.worker_utils import (
     IDLE_SLEEP_SECONDS,
     STALL_CHECK_SECONDS,
@@ -316,7 +316,7 @@ class DataWorker:
                 return
             try:
                 with span("write"):
-                    files = write_media_files(
+                    output = write_video_file(
                         self.config.results_dir,
                         job.request_id,
                         job.output_name,
@@ -326,7 +326,7 @@ class DataWorker:
                         self.replica.vocoder.config.output_sampling_rate,
                     )
             except BaseException as error:
-                logger.exception(f"Request {job.request_id} failed while writing output files")
+                logger.exception(f"Request {job.request_id} failed while writing output video")
                 self.completed_jobs.put({
                     "kind": "write_failed",
                     "role": self.role,
@@ -336,12 +336,12 @@ class DataWorker:
                 self._main_wake.set()
             else:
                 elapsed = time.monotonic() - job.started
-                logger.debug(f"Request {job.request_id} wrote output files in {elapsed:.2f}s")
+                logger.debug(f"Request {job.request_id} wrote output video in {elapsed:.2f}s")
                 self.completed_jobs.put({
                     "kind": "completed",
                     "role": self.role,
                     "request_id": job.request_id,
-                    **files,
+                    **output,
                 })
                 self._main_wake.set()
             finally:

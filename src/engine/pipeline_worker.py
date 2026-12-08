@@ -12,7 +12,7 @@ import torch.distributed as dist
 
 from src.config import EngineConfig
 from src.device_memory import device_memory, release_device_memory
-from src.engine.media import PinnedOutputPool, WriteJob, copy_audio_to_host, copy_video_to_host, write_media_files
+from src.engine.media import PinnedOutputPool, WriteJob, copy_audio_to_host, copy_video_to_host, write_video_file
 from src.engine.protocol import (
     FIRST_SEQ,
     KIND_ABORT,
@@ -367,7 +367,7 @@ class _Worker:
                 return
             try:
                 with span("write"):
-                    files = write_media_files(
+                    output = write_video_file(
                         self.config.results_dir,
                         job.request_id,
                         job.output_name,
@@ -377,7 +377,7 @@ class _Worker:
                         self.runtime.vocoder.config.output_sampling_rate,
                     )
             except BaseException as error:
-                logger.exception(f"Request {job.request_id} failed while writing output files")
+                logger.exception(f"Request {job.request_id} failed while writing output video")
                 self.completed_jobs.put({
                     "kind": "decode_failed",
                     "role": self.role,
@@ -392,7 +392,7 @@ class _Worker:
                     "kind": "completed",
                     "role": self.role,
                     "request_id": job.request_id,
-                    **files,
+                    **output,
                 })
                 self._main_wake.set()
             finally:

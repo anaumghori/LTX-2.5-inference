@@ -219,11 +219,9 @@ class _BaseCoordinator:
         )
 
     @staticmethod
-    def _unlink_media_files(video_path, audio_path):
+    def _unlink_video_file(video_path):
         if video_path:
             Path(video_path).unlink(missing_ok=True)
-        if audio_path:
-            Path(audio_path).unlink(missing_ok=True)
 
     def _check_memory_budgets(self, budgets, *, error_header, error_footer):
         """Log free vs. required VRAM for each worker and fail if any falls short."""
@@ -248,12 +246,11 @@ class _BaseCoordinator:
         result = GenerationResult(
             request_id=record.request_id,
             video_path=Path(event["video"]),
-            audio_path=Path(event["audio"]),
             frames=int(event["frames"]),
             duration_seconds=float(event["duration_seconds"]),
         )
         if record.future.cancelled():
-            self._unlink_media_files(result.video_path, result.audio_path)
+            self._unlink_video_file(result.video_path)
             logger.info(f"Request {record.request_id} cancelled as its result became available")
             return
         try:
@@ -261,7 +258,7 @@ class _BaseCoordinator:
         except InvalidStateError:
             if not record.future.cancelled():
                 raise
-            self._unlink_media_files(result.video_path, result.audio_path)
+            self._unlink_video_file(result.video_path)
             logger.info(f"Request {record.request_id} cancelled as its result became available")
         else:
             self._completed += 1
@@ -448,7 +445,7 @@ class PipelineCoordinator(_BaseCoordinator):
                 self._fail_future(record.future, error)
             self._decoding.clear()
             for early in self._early_decode_events.values():
-                self._unlink_media_files(early.get("video"), early.get("audio"))
+                self._unlink_video_file(early.get("video"))
             self._early_decode_events.clear()
             self._abandon_waiting(error)
             self._stop_workers(self.engine_config.failure_shutdown_grace_seconds)
@@ -671,7 +668,7 @@ class PipelineCoordinator(_BaseCoordinator):
     def _discard_decode_event(self, event):
         request_id = event["request_id"]
         self._send("front", {"kind": "request_finished", "request_id": request_id})
-        self._unlink_media_files(event.get("video"), event.get("audio"))
+        self._unlink_video_file(event.get("video"))
 
     def _has_active_request(self, request_id):
         return any(

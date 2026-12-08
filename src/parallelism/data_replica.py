@@ -4,16 +4,10 @@ import torch
 
 from src.cache import PromptEmbeddingCache, ResidualCache
 from src.logging_utils import get_logger
-from src.model.attention_backend import stage_backends
 from src.model.lora import lora_strength
-from src.model.pipeline import (
-    combine_guided_step,
-    pack_audio_latents,
-    pack_video_latents,
-    stage_one_schedulers,
-)
+from src.model.pipeline import combine_guided_step, stage_one_schedulers
 from src.parallelism.plan import stage2_settings, stg_pass_after_decision, uses_text_guidance
-from src.parallelism.runtime import DecodePayload, ExecutionRuntime, ExecutionState
+from src.parallelism.runtime import ExecutionRuntime, ExecutionState
 from src.profiling import end_step, span
 
 logger = get_logger(__name__)
@@ -43,7 +37,8 @@ class ReplicaState(ExecutionState):
 
 
 class DataReplica(ExecutionRuntime):
-    """Full single-GPU LTX-2.5 replica with pinned host offloading for the text encoder."""
+    """Full single-GPU LTX-2.5 replica supporting GPU-resident or host-staged text encoding."""
+
     def __init__(
         self,
         model_config,
@@ -61,7 +56,6 @@ class DataReplica(ExecutionRuntime):
         device,
         dtype,
         plan,
-        lora_installed,
     ):
         super().__init__(
             model_config,
@@ -70,7 +64,6 @@ class DataReplica(ExecutionRuntime):
             device,
             dtype,
             plan,
-            lora_installed,
             duration_head=duration_head,
         )
         self.tokenizer = tokenizer
@@ -83,15 +76,10 @@ class DataReplica(ExecutionRuntime):
         self.upsampler = upsampler
         self.prompt_cache = PromptEmbeddingCache()
 
-    def _validate(self, settings):
-        self._validate_prompt_settings(settings)
-        if settings.higher_resolution and self.upsampler is None:
-            raise ValueError("higher_resolution is enabled but no upsampler is loaded.")
-
     @torch.no_grad()
     def prepare(self, request_id, settings):
-        """Prepare prompts, grids, noise, schedulers, and optional reference tokens on one GPU."""
-        self._validate(settings)
+        """Prepare prompts, grids, noise, schedulers, and reference tokens on one GPU."""
+        self._validate_prompt_settings(settings)
         device = self.device
         prompts = self.prepare_prompts(
             settings,
@@ -110,39 +98,16 @@ class DataReplica(ExecutionRuntime):
             f"{video_grid.tokens} video tokens, {audio_grid.tokens} audio tokens"
         )
         generator = torch.Generator(device=device).manual_seed(settings.seed)
-        patch_size = self.geometry.transformer_patch_size
-        patch_size_t = self.geometry.transformer_patch_size_t
-        video_shape = (
-            1,
-            self.geometry.latent_channels,
-            video_grid.latent_frames,
-            video_grid.latent_height,
-            video_grid.latent_width,
-        )
-        latents = pack_video_latents(
-            torch.randn(video_shape, generator=generator, device=device, dtype=torch.float32),
-            patch_size,
-            patch_size_t,
-        )
-        audio_shape = (1, self.geometry.audio_latent_channels, audio_grid.frames, audio_grid.mel_bins)
-        audio_latents = pack_audio_latents(
-            torch.randn(audio_shape, generator=generator, device=device, dtype=torch.float32)
-        )
+        latents, audio_latents = self._pack_initial_noise(video_grid, audio_grid, generator)
         ref_tokens = None
         refined_ref_tokens = None
         ref_token_mask = None
         if settings.image_path:
             ref_tokens, refined_ref_tokens = self.encode_reference_tokens(
-                self.vae,
-                settings.image_path,
-                settings.height,
-                settings.width,
-                include_refined=settings.higher_resolution,
+                self.vae, settings.image_path, settings.height, settings.width
             )
-            tokens_per_frame = video_grid.tokens_per_frame
-            latents[:, :tokens_per_frame] = (
-                settings.image_strength * ref_tokens.unsqueeze(0)
-                + (1 - settings.image_strength) * latents[:, :tokens_per_frame]
+            self._blend_reference_tokens(
+                latents, ref_tokens.unsqueeze(0), video_grid.tokens_per_frame, settings.image_strength
             )
             ref_token_mask = self._ref_token_mask(video_grid)
         scheduler, audio_scheduler, timesteps = stage_one_schedulers(
@@ -165,7 +130,6 @@ class DataReplica(ExecutionRuntime):
             stage=0,
             stage_settings=settings,
             passes=self._stage_passes(settings, cache),
-            queue=[],
             step_reuse=False,
             generator=generator,
             prompt_embeds=prompts.stage1_video,
@@ -195,7 +159,7 @@ class DataReplica(ExecutionRuntime):
             text_guidance=uses_text_guidance(settings),
         )
 
-    def _execute_pass(self, state, plan, *, captured, cfg_conditioning):
+    def _execute_pass(self, state, plan, *, captured=None, cfg_conditioning=None):
         if plan.name == "stg" and plan.start_block > 0:
             state_pair = captured.get("state")
             if state_pair is None:
@@ -205,7 +169,7 @@ class DataReplica(ExecutionRuntime):
                 )
             conditioning = cfg_conditioning.positive_branch()
             hidden_states, audio_hidden_states = state_pair
-            with lora_strength(self._adapter_strength(state)), stage_backends(self._backend_stage(state)):
+            with lora_strength(self._adapter_strength(state)):
                 hidden_states, audio_hidden_states, _ = self._blocks(
                     state,
                     plan,
@@ -217,43 +181,15 @@ class DataReplica(ExecutionRuntime):
                     hi=self.plan.block_count,
                 )
                 video, audio = self.transformer.finalize(
-                hidden_states,
-                audio_hidden_states,
-                conditioning,
-                ref_token_mask=state.ref_token_mask,
-            )
+                    hidden_states,
+                    audio_hidden_states,
+                    conditioning,
+                    ref_token_mask=state.ref_token_mask,
+                )
             return False, video, audio, conditioning
 
-        if plan.name == "cfg":
-            prompt_embeds = state.prompt_embeds
-            audio_prompt_embeds = state.audio_prompt_embeds
-            attention_mask = state.attention_mask
-        else:
-            prompt_embeds = state.pos_prompt_embeds
-            audio_prompt_embeds = state.pos_audio_prompt_embeds
-            attention_mask = state.pos_attention_mask
-        batch = plan.batch
-        timestep = state.timesteps[state.step_index].expand(batch)
-        latent_model_input = torch.cat([state.latents] * batch).to(self.dtype)
-        audio_model_input = torch.cat([state.audio_latents] * batch).to(self.dtype)
-        video_timestep = self._video_timestep(
-            timestep, state.stage_settings.image_strength, state.ref_token_mask is not None
-        )
-        with lora_strength(self._adapter_strength(state)), stage_backends(self._backend_stage(state)):
-            hidden_states, audio_hidden_states, conditioning = self.transformer.run_input(
-                latent_model_input,
-                audio_model_input,
-                timestep=video_timestep,
-                audio_timestep=timestep,
-                sigma=timestep,
-                encoder_hidden_states=prompt_embeds,
-                audio_encoder_hidden_states=audio_prompt_embeds,
-                encoder_attention_mask=attention_mask,
-                audio_encoder_attention_mask=attention_mask,
-                video_keyframes_mask=state.keyframes_mask,
-                use_cross_timestep=True,
-                prompts_projected=True,
-            )
+        with lora_strength(self._adapter_strength(state)):
+            hidden_states, audio_hidden_states, conditioning = self._run_pass_input(state, plan)
             reuse = None if plan.cached else False
             hidden_states, audio_hidden_states, reuse = self._blocks(
                 state,
@@ -284,9 +220,13 @@ class DataReplica(ExecutionRuntime):
         cfg_plan = state.passes[0]
         with span(f"pass {cfg_plan.name} b{cfg_plan.batch}"):
             reuse, video, audio, cfg_conditioning = self._execute_pass(
-                state, cfg_plan, captured=captured, cfg_conditioning=None
+                state, cfg_plan, captured=captured
             )
         state.step_reuse = reuse if cfg_plan.cached else False
+        logger.debug(
+            f"Request {state.request_id} stage {state.stage + 1} step {state.step_index}: "
+            f"reuse={state.step_reuse}"
+        )
         predictions[cfg_plan.name] = (video, audio)
         stg_plan = stg_pass_after_decision(state.passes, state.step_reuse)
         if stg_plan is not None:
@@ -304,9 +244,7 @@ class DataReplica(ExecutionRuntime):
             if plan.name == "stg" or (state.step_reuse and plan.name == "modality"):
                 continue
             with span(f"pass {plan.name} b{plan.batch}"):
-                _, p_video, p_audio, _ = self._execute_pass(
-                    state, plan, captured=captured, cfg_conditioning=cfg_conditioning
-                )
+                _, p_video, p_audio, _ = self._execute_pass(state, plan)
             predictions[plan.name] = (p_video, p_audio)
         with span("combine"):
             state.latents, state.audio_latents = combine_guided_step(
@@ -364,12 +302,7 @@ class DataReplica(ExecutionRuntime):
         state.stage = 1
         state.stage_settings = stage2_settings(state.settings)
         state.text_guidance = uses_text_guidance(state.stage_settings)
-        state.prompt_embeds = state.pos_prompt_embeds = state.stage2_prompt_embeds
-        state.audio_prompt_embeds = state.pos_audio_prompt_embeds = state.stage2_audio_prompt_embeds
-        state.attention_mask = state.pos_attention_mask = state.stage2_attention_mask
-        state.stage2_prompt_embeds = None
-        state.stage2_audio_prompt_embeds = None
-        state.stage2_attention_mask = None
+        self._swap_stage2_prompts(state)
         state.scheduler, state.audio_scheduler, state.timesteps = self.stage_two_schedulers()
         state.step_index = 0
         state.step_reuse = False
@@ -385,15 +318,6 @@ class DataReplica(ExecutionRuntime):
         logger.debug(
             f"Request {state.request_id} refinement stage prepared: {refined.tokens} video tokens at "
             f"{refined.latent_height}x{refined.latent_width}, {len(state.timesteps)} steps"
-        )
-
-    def decode_payload(self, state):
-        return DecodePayload(
-            latents=state.latents,
-            audio_latents=state.coarse_audio_latents if state.stage == 1 else state.audio_latents,
-            video_grid=state.video_grid,
-            audio_grid=state.audio_grid,
-            seed=state.settings.seed,
         )
 
     def decode(self, payload):

@@ -2,9 +2,8 @@ import dataclasses
 from typing import Optional
 import torch
 
-from src.cache import ResidualCache
+from src.cache import CACHE_EXHAUSTED_EPOCH, ResidualCache
 from src.logging_utils import get_logger
-from src.model.attention_backend import stage_backends
 from src.model.lora import lora_strength
 from src.model.pipeline import combine_guided_step, stage_one_schedulers
 from src.model.transformer import (
@@ -13,7 +12,7 @@ from src.model.transformer import (
     PassConditioning,
 )
 from src.parallelism.plan import stage2_settings, stg_pass_after_decision, uses_text_guidance
-from src.parallelism.runtime import DecodePayload, ExecutionRuntime, ExecutionState
+from src.parallelism.runtime import ExecutionRuntime, ExecutionState
 from src.profiling import end_step
 
 logger = get_logger(__name__)
@@ -22,6 +21,7 @@ logger = get_logger(__name__)
 @dataclasses.dataclass
 class BackLane(ExecutionState):
     """The second GPU's own state, on top of what every lane carries."""
+    queue: list
     coarse_audio_latents: Optional[torch.Tensor]
     scheduler: object
     audio_scheduler: object
@@ -36,7 +36,8 @@ class BackLane(ExecutionState):
 
 
 class BackHalf(ExecutionRuntime):
-    """The pipeline components on the second GPU: trailing blocks, samplers, decoders, and file output."""
+    """The pipeline components on the second GPU: trailing blocks, samplers, and decoders."""
+
     def __init__(
         self,
         model_config,
@@ -49,25 +50,16 @@ class BackHalf(ExecutionRuntime):
         device,
         dtype,
         split,
-        lora_installed,
     ):
-        super().__init__(model_config, engine_config, transformer, device, dtype, split, lora_installed)
+        super().__init__(model_config, engine_config, transformer, device, dtype, split)
         self.vae = vae
         self.audio_vae = audio_vae
         self.vocoder = vocoder
         self.upsampler = upsampler
 
-    def _validate(self, settings):
-        self._check_crop_size(settings)
-        if settings.higher_resolution and self.upsampler is None:
-            raise ValueError("higher_resolution is enabled but no upsampler is loaded.")
-        self._check_refinement_support(settings)
-        self._check_patch_size(settings)
-
     @torch.no_grad()
     def prepare(self, request_id, lane_index, settings, num_frames):
         """Build a request's coarse-stage state and encode its reference frame, if any."""
-        self._validate(settings)
         video_grid = self.geometry.video_grid_for(num_frames, settings.height, settings.width)
         audio_grid = self.geometry.audio_grid(num_frames)
         ref_tokens = None
@@ -75,11 +67,7 @@ class BackHalf(ExecutionRuntime):
         ref_token_mask = None
         if settings.image_path:
             ref_tokens, refined_ref_tokens = self.encode_reference_tokens(
-                self.vae,
-                settings.image_path,
-                settings.height,
-                settings.width,
-                include_refined=settings.higher_resolution,
+                self.vae, settings.image_path, settings.height, settings.width
             )
             ref_token_mask = self._ref_token_mask(video_grid)
         lane = BackLane(
@@ -120,7 +108,7 @@ class BackHalf(ExecutionRuntime):
                 self.model_config.scheduler, lane.settings, self.device
             )
             lane.cache = None
-            if self.plan.split_index < self.plan.cache_end:
+            if self.plan.cache_start > 0 and self.plan.split_index < self.plan.cache_end:
                 lane.cache = ResidualCache(
                     total_blocks=self.plan.block_count,
                     replay_start=self.plan.split_index,
@@ -160,11 +148,10 @@ class BackHalf(ExecutionRuntime):
         self._open_step(lane)
         lane.queue = [plan for plan in lane.passes if plan.name != "stg"]
         lane.predictions = {}
-        lane.cached_guidance_deltas.clear()
         lane.captured = {}
 
     def _run_blocks(self, lane, plan, hidden_states, audio_hidden_states, conditioning, reuse):
-        with lora_strength(self._adapter_strength(lane)), stage_backends(self._backend_stage(lane)):
+        with lora_strength(self._adapter_strength(lane)):
             hidden_states, audio_hidden_states, used = self._blocks(
                 lane,
                 plan,
@@ -202,11 +189,6 @@ class BackHalf(ExecutionRuntime):
                 f"Request {lane.request_id} expected pass {plan.name} with batch {plan.batch} but received "
                 f"pass code {header.pass_code} with batch {header.batch}."
             )
-        if header.start_block != 0:
-            raise RuntimeError(
-                f"Request {lane.request_id} received a {plan.name} pass that starts at block "
-                f"{header.start_block}; only passes built from the top of the stack cross the boundary."
-            )
         hidden_states, audio_hidden_states = tensors[0], tensors[1]
         if (
             header.video_tokens != hidden_states.shape[1]
@@ -232,6 +214,8 @@ class BackHalf(ExecutionRuntime):
                     f"step {header.cache_epoch}, but this half recorded it at step {recorded}; the two halves "
                     "disagree about which step they are in."
                 )
+        elif plan.cached and header.cache_epoch == CACHE_EXHAUSTED_EPOCH and lane.cache is not None:
+            lane.cache.mark_exhausted()
         conditioning = self._conditioning(lane, plan, header, tensors[2:])
         reuse, video, audio = self._run_blocks(
             lane, plan, hidden_states, audio_hidden_states, conditioning, header.reuse
@@ -240,7 +224,7 @@ class BackHalf(ExecutionRuntime):
         if plan.cached:
             lane.step_reuse = reuse
         if plan.name == "cfg":
-            lane.cfg_conditioning = conditioning
+            lane.cfg_conditioning = conditioning.clone_step_tensors()
         return reuse
 
     def _conditioning(self, lane, plan, header, sent):
@@ -255,7 +239,10 @@ class BackHalf(ExecutionRuntime):
                 f"expected {expected} with carries_conditioning={header.carries_conditioning}."
             )
         if header.carries_conditioning:
-            lane.conditioning[key] = sent[STEP_CONDITIONING_TENSORS:]
+            lane.conditioning[key] = tuple(
+                tensor if tensor.numel() == 0 else tensor.clone()
+                for tensor in sent[STEP_CONDITIONING_TENSORS:]
+            )
         constant = lane.conditioning.get(key)
         if constant is None:
             raise RuntimeError(
@@ -314,7 +301,6 @@ class BackHalf(ExecutionRuntime):
         lane.step_index += 1
         lane.queue = []
         lane.predictions = {}
-        lane.cached_guidance_deltas.clear()
         lane.captured = {}
         end_step(lane.lane)
         return lane.latents, lane.audio_latents
@@ -387,14 +373,8 @@ class BackHalf(ExecutionRuntime):
         )
         return lane.latents, lane.audio_latents
 
-    def decode_payload(self, lane):
-        return DecodePayload(
-            latents=lane.latents,
-            audio_latents=lane.coarse_audio_latents if lane.stage == 1 else lane.audio_latents,
-            video_grid=lane.video_grid,
-            audio_grid=lane.audio_grid,
-            seed=lane.settings.seed,
-        )
+    def decode_video(self, payload):
+        return self.decode_video_latents(self.vae, payload)
 
-    def decode(self, payload):
-        return self.decode_media(self.vae, self.audio_vae, self.vocoder, payload)
+    def decode_audio(self, payload):
+        return self.decode_audio_latents(self.audio_vae, self.vocoder, payload)

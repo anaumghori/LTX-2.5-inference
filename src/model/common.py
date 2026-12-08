@@ -3,6 +3,7 @@ import math
 import torch
 import torch.nn as nn
 
+
 @contextlib.contextmanager
 def default_float_dtype(dtype):
     previous = torch.get_default_dtype()
@@ -33,37 +34,20 @@ def timestep_frequencies(embedding_dim, downscale_freq_shift=1, max_period=10000
     return freqs if device is None else freqs.to(device=device)
 
 
-def get_timestep_embedding(timesteps, embedding_dim, flip_sin_to_cos=False, downscale_freq_shift=1, scale=1, max_period=10000, freqs=None):
-    """Build sinusoidal embeddings for a batch of timesteps.
-
-    Args:
-        timesteps: One timestep value per batch entry.
-        embedding_dim: Width of the returned embeddings.
-        flip_sin_to_cos: Swap the sine and cosine halves.
-        downscale_freq_shift: Frequency denominator adjustment.
-        scale: Multiplier applied to the timesteps before encoding.
-        max_period: Longest oscillation period.
-        freqs: Frequency ladder from `timestep_frequencies`, already on the
-            timestep device. Built on demand when omitted.
-    """
+def get_timestep_embedding(timesteps, embedding_dim, downscale_freq_shift=1, scale=1, freqs=None):
+    """Build sinusoidal embeddings for a batch of timesteps."""
     half_dim = embedding_dim // 2
-    if freqs is None:
-        freqs = timestep_frequencies(embedding_dim, downscale_freq_shift, max_period, device=timesteps.device)
     emb = scale * timesteps[:, None].float() * freqs[None, :]
     emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
-    if flip_sin_to_cos:
-        emb = torch.cat([emb[:, half_dim:], emb[:, :half_dim]], dim=-1)
-    if embedding_dim % 2 == 1:
-        emb = torch.nn.functional.pad(emb, (0, 1, 0, 0))
-    return emb
+    return torch.cat([emb[:, half_dim:], emb[:, :half_dim]], dim=-1)
 
 
 class Timesteps(nn.Module):
     """Project raw timesteps into sinusoidal embeddings."""
+
     def __init__(self, num_channels, flip_sin_to_cos, downscale_freq_shift, scale=1):
         super().__init__()
         self.num_channels = num_channels
-        self.flip_sin_to_cos = flip_sin_to_cos
         self.downscale_freq_shift = downscale_freq_shift
         self.scale = scale
         self._freqs = {}
@@ -77,7 +61,6 @@ class Timesteps(nn.Module):
         return get_timestep_embedding(
             timesteps,
             self.num_channels,
-            flip_sin_to_cos=self.flip_sin_to_cos,
             downscale_freq_shift=self.downscale_freq_shift,
             scale=self.scale,
             freqs=freqs,
@@ -86,11 +69,12 @@ class Timesteps(nn.Module):
 
 class TimestepEmbedding(nn.Module):
     """Map sinusoidal timestep embeddings through a small feed-forward network."""
-    def __init__(self, in_channels, time_embed_dim, out_dim=None):
+
+    def __init__(self, in_channels, time_embed_dim):
         super().__init__()
         self.linear_1 = nn.Linear(in_channels, time_embed_dim, bias=True)
         self.act = nn.SiLU()
-        self.linear_2 = nn.Linear(time_embed_dim, out_dim if out_dim is not None else time_embed_dim, bias=True)
+        self.linear_2 = nn.Linear(time_embed_dim, time_embed_dim, bias=True)
 
     def forward(self, sample):
         sample = self.linear_1(sample)
@@ -151,35 +135,8 @@ def duration_frame_bounds(frame_rate, min_seconds, max_seconds, temporal_compres
     return min_frames, max_frames
 
 
-def nearest_valid_frame_count(frame_count, temporal_compression_ratio, min_frames, max_frames):
-    """Return the closest valid frame count inside the allowed window.
-
-    Valid counts are one plus multiples of the temporal compression ratio. Ties
-    use the shorter video. The bounds must contain at least one grid point.
-    """
-    if not math.isfinite(frame_count):
-        raise ValueError(f"frame_count must be finite, got {frame_count}.")
-    if temporal_compression_ratio < 1:
-        raise ValueError(
-            f"temporal_compression_ratio must be positive, got {temporal_compression_ratio}."
-        )
-    if min_frames < 1 or max_frames < min_frames:
-        raise ValueError(f"invalid frame window [{min_frames}, {max_frames}].")
-    first_grid_frame = min_frames + ((1 - min_frames) % temporal_compression_ratio)
-    last_grid_frame = max_frames - ((max_frames - 1) % temporal_compression_ratio)
-    if first_grid_frame > last_grid_frame:
-        raise ValueError(f"frame window [{min_frames}, {max_frames}] contains no temporal grid point.")
-    lower = math.floor((frame_count - 1) / temporal_compression_ratio) * temporal_compression_ratio + 1
-    upper = lower + temporal_compression_ratio
-    nearest = lower if frame_count - lower <= upper - frame_count else upper
-    return max(first_grid_frame, min(nearest, last_grid_frame))
-
-
 def resolve_num_frames(seconds, frame_rate, temporal_compression_ratio, min_seconds, max_seconds):
-    """Resolve a duration to the nearest valid frame count.
-    Durations outside the supported range are clamped rather than rejected.
-    NaN is the exception, since it cannot be clamped.
-    """
+    """Resolve a duration to the nearest valid frame count on the temporal grid."""
     min_frames, max_frames = duration_frame_bounds(
         frame_rate, min_seconds, max_seconds, temporal_compression_ratio
     )
@@ -190,25 +147,20 @@ def resolve_num_frames(seconds, frame_rate, temporal_compression_ratio, min_seco
     if math.isnan(seconds):
         raise ValueError("duration must be a real number of seconds, got NaN.")
     clamped_seconds = min(max(seconds, min_seconds), max_seconds)
-    return nearest_valid_frame_count(
-        clamped_seconds * frame_rate, temporal_compression_ratio, min_frames, max_frames
-    )
+    frame_count = clamped_seconds * frame_rate
+    first_grid_frame = min_frames + ((1 - min_frames) % temporal_compression_ratio)
+    last_grid_frame = max_frames - ((max_frames - 1) % temporal_compression_ratio)
+    lower = math.floor((frame_count - 1) / temporal_compression_ratio) * temporal_compression_ratio + 1
+    upper = lower + temporal_compression_ratio
+    nearest = lower if frame_count - lower <= upper - frame_count else upper
+    return max(first_grid_frame, min(nearest, last_grid_frame))
 
 
 class DiagonalGaussian:
-    """Wrap encoder output as a diagonal Gaussian posterior.
-    The channel axis holds the mean followed by the log-variance. Sampling draws
-    fresh noise, while the mode returns the mean directly for deterministic output.
-    """
-    def __init__(self, parameters):
-        self.mean, self.logvar = torch.chunk(parameters, 2, dim=1)
-        self.logvar = torch.clamp(self.logvar, -30.0, 20.0)
-        self.std = torch.exp(0.5 * self.logvar)
+    """Wrap encoder output as a diagonal Gaussian posterior whose mode is the mean."""
 
-    def sample(self, generator=None):
-        return self.mean + self.std * torch.randn(
-            self.mean.shape, generator=generator, device=self.mean.device, dtype=self.mean.dtype
-        )
+    def __init__(self, parameters):
+        self.mean, _ = torch.chunk(parameters, 2, dim=1)
 
     def mode(self):
         return self.mean

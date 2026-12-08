@@ -86,16 +86,20 @@ def has_guidance_passes(settings):
 
 def plan_split(block_count, settings, cache_settings):
     has_stg, has_modality = has_guidance_passes(settings)
+    if has_stg and not settings.stg_blocks:
+        raise ValueError("stg_blocks cannot be empty when STG guidance is enabled.")
     stg_start = min(settings.stg_blocks) if has_stg else block_count
     full_stack_passes = (2 if uses_text_guidance(settings) else 1) + (1 if has_modality else 0)
     mid_stack_blocks = block_count - stg_start if has_stg else 0
     split = round((block_count * full_stack_passes + mid_stack_blocks) / (2 * full_stack_passes))
     lower_bound = cache_settings.leading_blocks + 1
-    upper_bound = min(block_count - cache_settings.tail_blocks, stg_start)
+    cache_end = block_count - cache_settings.tail_blocks
+    max_split_for_cache = cache_end - 1 if cache_settings.leading_blocks > 0 else cache_end
+    upper_bound = min(max_split_for_cache, stg_start)
     if lower_bound > upper_bound:
         raise ValueError(
             f"The cache keeps blocks {cache_settings.leading_blocks} through "
-            f"{block_count - cache_settings.tail_blocks - 1} and the mid-stack pass starts at {stg_start}, "
+            f"{cache_end - 1} and the mid-stack pass starts at {stg_start}, "
             "so there is no block to split after."
         )
     split = min(max(split, lower_bound), upper_bound)
@@ -103,7 +107,7 @@ def plan_split(block_count, settings, cache_settings):
         block_count=block_count,
         front_blocks=split,
         cache_start=cache_settings.leading_blocks,
-        cache_end=block_count - cache_settings.tail_blocks,
+        cache_end=cache_end,
         stg_start=stg_start,
         has_stg=has_stg,
     )
@@ -111,6 +115,8 @@ def plan_split(block_count, settings, cache_settings):
 
 def plan_full_stack(block_count, settings, cache_settings):
     has_stg, _ = has_guidance_passes(settings)
+    if has_stg and not settings.stg_blocks:
+        raise ValueError("stg_blocks cannot be empty when STG guidance is enabled.")
     stg_start = min(settings.stg_blocks) if has_stg else block_count
     cache_start = cache_settings.leading_blocks
     cache_end = block_count - cache_settings.tail_blocks
@@ -156,7 +162,7 @@ class PassPlan:
 
 
 def step_passes(settings, plan):
-    """The passes one step runs, in execution order"""
+    """The passes one step runs, in execution order."""
     stg, modality = has_guidance_passes(settings)
     text_guidance = uses_text_guidance(settings)
     passes = [

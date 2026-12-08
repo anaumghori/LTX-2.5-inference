@@ -13,7 +13,7 @@ def _to_cpu(tensor):
 
 
 def _to_device(tensor, device):
-    return None if tensor is None else tensor.to(device=device, non_blocking=tensor.is_pinned())
+    return None if tensor is None else tensor.to(device=device)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -27,17 +27,7 @@ class PositivePromptEntry:
     stage2_mask: Optional[torch.Tensor]
 
 
-@dataclasses.dataclass(frozen=True)
-class NegativePromptEntry:
-    """Connector outputs cached on CPU for one negative prompt."""
-    video: torch.Tensor
-    audio: torch.Tensor
-    mask: Optional[torch.Tensor]
-
-
 class PromptEmbeddingCache:
-    """Bounded CPU LRU cache for connector-level prompt embeddings"""
-
     def __init__(self, max_entries=8):
         if max_entries < 1:
             raise ValueError(f"max_entries must be at least 1, got {max_entries}.")
@@ -95,19 +85,16 @@ class PromptEmbeddingCache:
         logger.debug(
             f"Negative prompt cache hit (seq_len={max_sequence_length}, cached={len(self._negative)})"
         )
+        video, audio, mask = entry
         return (
-            _to_device(entry.video, device),
-            _to_device(entry.audio, device),
-            _to_device(entry.mask, device),
+            _to_device(video, device),
+            _to_device(audio, device),
+            _to_device(mask, device),
         )
 
     def put_negative(self, negative_prompt, max_sequence_length, video, audio, mask):
         key = (negative_prompt, max_sequence_length)
-        self._negative[key] = NegativePromptEntry(
-            video=_to_cpu(video),
-            audio=_to_cpu(audio),
-            mask=_to_cpu(mask),
-        )
+        self._negative[key] = (_to_cpu(video), _to_cpu(audio), _to_cpu(mask))
         self._negative.move_to_end(key)
         while len(self._negative) > self.max_entries:
             self._negative.popitem(last=False)

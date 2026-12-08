@@ -5,12 +5,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.logging_utils import get_logger
+from src.model.transformer import FUSED_ATTENTION_GROUPS, _ForeignBlock
 
 logger = get_logger(__name__)
 
-# Checkpoint files name the same layers differently than this codebase, so each entry
-# maps a checkpoint prefix to the matching local path. Longer, more specific prefixes
-# come first because only the first matching entry is applied to each weight name.
+# Checkpoint files name layers differently than this codebase; longer prefixes come first
+# because only the first matching prefix is applied.
 CHECKPOINT_TO_LOCAL_PREFIXES = [
     ("audio_embeddings_connector.transformer_1d_blocks.", "connectors.audio_connector.transformer_blocks."),
     ("video_embeddings_connector.transformer_1d_blocks.", "connectors.video_connector.transformer_blocks."),
@@ -31,6 +31,7 @@ CHECKPOINT_TO_LOCAL_PREFIXES = [
 # The strength every adapter currently computes with. Defaulting to 0.0 ensures an
 # adapter never fires outside an explicit stage scope.
 _strength = 0.0
+
 
 @contextlib.contextmanager
 def lora_strength(value):
@@ -73,13 +74,7 @@ def map_lora_target(key):
 
 
 def parse_lora_state_dict(state):
-    """Collect LoRA matrices from a checkpoint into per-layer entries.
-    Groups each layer's A and B matrices with its scaling factor, then splits
-    the entries into transformer targets and connector targets.
-
-    Args:
-        state: Raw LoRA weights loaded from the checkpoint file.
-    """
+    """Collect LoRA matrices from a checkpoint into transformer and connector target maps."""
     flat = {}
     scales = {}
     for key, value in state.items():
@@ -120,11 +115,9 @@ def parse_lora_state_dict(state):
 
 
 def resolve_parent(root, dotted_path):
-    """Find the parent module and attribute name for a dotted LoRA target path."""
+    """Find the parent module and attribute name for a dotted target path."""
     parts = dotted_path.split(".")
     module = root
-    # Numeric segments address entries inside a list-like container rather than named
-    # attributes, which is how per-layer blocks are stored.
     for part in parts[:-1]:
         if part.isdigit():
             module = module[int(part)]
@@ -133,12 +126,77 @@ def resolve_parent(root, dotted_path):
     return module, parts[-1]
 
 
+def replace_module(root, dotted_path, new_module):
+    """Install `new_module` at `dotted_path` inside `root`."""
+    holder, attribute = resolve_parent(root, dotted_path)
+    if attribute.isdigit():
+        holder[int(attribute)] = new_module
+    else:
+        setattr(holder, attribute, new_module)
+
+
+def iter_linears(root, *, include_types=()):
+    """Yield `(path, wrapped)` for every convertible linear, skipping `.base` inside LoRA wrappers."""
+    wrappers = {
+        path for path, module in root.named_modules() if isinstance(module, LoRAAugmentedLinear)
+    }
+    plan = []
+    for path, module in root.named_modules():
+        if not path:
+            continue
+        if include_types and isinstance(module, include_types):
+            plan.append((path, False))
+            continue
+        if isinstance(module, LoRAAugmentedLinear):
+            plan.append((path, True))
+            continue
+        if not isinstance(module, nn.Linear):
+            continue
+        if path.endswith(".base") and path[: -len(".base")] in wrappers:
+            continue
+        plan.append((path, False))
+    return plan
+
+
+def concat_linear_params(bases, *, allow_mixed_bias=True, context="layers"):
+    """Concatenate weights and optional biases along output rows across fused projections."""
+    weight = torch.cat([base.weight.detach() for base in bases], dim=0)
+    bias_flags = [base.bias is not None for base in bases]
+    if not any(bias_flags):
+        return weight, None
+    if not all(bias_flags) and not allow_mixed_bias:
+        raise RuntimeError(f"Cannot fuse {context}: inconsistent bias presence {bias_flags}.")
+    bias = torch.cat(
+        [
+            base.bias.detach()
+            if base.bias is not None
+            else torch.zeros(base.out_features, device=weight.device, dtype=weight.dtype)
+            for base in bases
+        ],
+        dim=0,
+    )
+    return weight, bias
+
+
+def validate_stage2_strength(stage2_strength, context):
+    """Ensure a pre-merged Stage-2 LoRA strength is a positive finite float."""
+    if (
+        stage2_strength is None
+        or not math.isfinite(float(stage2_strength))
+        or float(stage2_strength) <= 0.0
+    ):
+        raise ValueError(
+            f"{context} requires a positive finite stage2_lora_strength, got {stage2_strength!r}."
+        )
+    return float(stage2_strength)
+
+
 class LoRAAugmentedLinear(nn.Module):
     """A linear layer with a low-rank adapter added to its output."""
+
     def __init__(self, base, lora_a, lora_b, scale):
         super().__init__()
         self.base = base
-        # Keep the adapter on the base layer's device and precision.
         device = base.weight.device
         dtype = base.weight.dtype
         self.lora_A = nn.Parameter(lora_a.detach().clone().to(device=device, dtype=dtype))
@@ -152,72 +210,177 @@ class LoRAAugmentedLinear(nn.Module):
         strength = _strength
         if strength == 0.0:
             return self.base(x)
-        if isinstance(self.base, nn.Linear):
-            rows = x.numel() // self.base.in_features
-            if rows > self._fuse_row_threshold:
-                weight = torch.addmm(
-                    self.base.weight,
-                    self.lora_B,
-                    self.lora_A,
-                    alpha=strength * self.lora_scale,
-                )
-                return F.linear(x, weight, self.base.bias)
+        rows = x.numel() // self.base.in_features
+        if rows > self._fuse_row_threshold:
+            weight = torch.addmm(
+                self.base.weight,
+                self.lora_B,
+                self.lora_A,
+                alpha=strength * self.lora_scale,
+            )
+            return F.linear(x, weight, self.base.bias)
         out = self.base(x)
-        # Run the low-rank path in its stored precision for stability, then convert back
-        # so the adjustment matches the base output before the two are combined.
+        # Run the low-rank path in its stored precision for stability before adding to `out`.
         lora_out = F.linear(F.linear(x.to(self.lora_A.dtype), self.lora_A), self.lora_B)
         return out + (strength * self.lora_scale) * lora_out.to(out.dtype)
 
 
-def apply_lora(root, entries, scale=1.0):
-    """Attach LoRA adapters to the matching linear layers of a module.
+def merge_lora_weight(module, wrapped, stage2_lora_strength):
+    """Return a detached weight matrix with any Stage-2 LoRA adapter baked in at `stage2_lora_strength`."""
+    base = module.base if wrapped else module
+    if not wrapped:
+        return base.weight.detach()
+    return torch.addmm(
+        base.weight.detach(),
+        module.lora_B.detach(),
+        module.lora_A.detach(),
+        alpha=float(stage2_lora_strength) * module.lora_scale,
+    )
 
-    A target with no matching layer is skipped, because each GPU holds only its own share
-    of the block stack while the adapter covers the whole model. If nothing matches at
-    all, the adapter does not belong to this GPU side and that is an error. A failure
-    partway through puts every already-swapped layer back, so the model is never left
-    with only some of the adapter applied.
 
-    Args:
-        root: Module whose linear layers should receive adapters.
-        entries: Parsed LoRA entries mapping layer paths to weight pairs.
-        scale: Extra multiplier applied on top of each entry's own scale.
-    """
-    originals = []
-    skipped = []
-    try:
-        for target, pair in entries.items():
-            try:
-                parent, name = resolve_parent(root, target)
-                base = getattr(parent, name, None)
-            except (AttributeError, IndexError, TypeError):
-                base = None
-            if not isinstance(base, nn.Linear):
-                skipped.append(target)
+class FusedLoRAAugmentedLinear(nn.Module):
+    """Fused QKV/KV linear whose component slices keep independent Stage-2 LoRA adapters."""
+    def __init__(self, base, components):
+        super().__init__()
+        self.base = base
+        self.lora_As = nn.ParameterList()
+        self.lora_Bs = nn.ParameterList()
+        slices = []
+        offset = 0
+        for comp in components:
+            if isinstance(comp, LoRAAugmentedLinear):
+                out_features = comp.base.out_features
+                adapter_idx = len(self.lora_As)
+                self.lora_As.append(nn.Parameter(comp.lora_A.detach().clone()))
+                self.lora_Bs.append(nn.Parameter(comp.lora_B.detach().clone()))
+                slices.append((offset, out_features, comp.lora_scale, adapter_idx))
+            else:
+                out_features = comp.out_features
+                slices.append((offset, out_features, 0.0, None))
+            offset += out_features
+        self._slices = tuple(slices)
+        self._fuse_row_threshold = (base.in_features * base.out_features) // (
+            base.in_features + base.out_features
+        )
+
+    def forward(self, x):
+        strength = _strength
+        if strength == 0.0:
+            return self.base(x)
+        rows = x.numel() // self.base.in_features
+        if rows > self._fuse_row_threshold:
+            weight_chunks = [
+                self.base.weight[offset : offset + length]
+                if adapter_idx is None
+                else torch.addmm(
+                    self.base.weight[offset : offset + length],
+                    self.lora_Bs[adapter_idx],
+                    self.lora_As[adapter_idx],
+                    alpha=strength * scale,
+                )
+                for offset, length, scale, adapter_idx in self._slices
+            ]
+            return F.linear(x, torch.cat(weight_chunks, dim=0), self.base.bias)
+        out = self.base(x)
+        delta_chunks = [
+            out.new_zeros((*out.shape[:-1], length))
+            if adapter_idx is None
+            else (strength * scale)
+            * F.linear(
+                F.linear(x.to(self.lora_As[adapter_idx].dtype), self.lora_As[adapter_idx]),
+                self.lora_Bs[adapter_idx],
+            ).to(out.dtype)
+            for offset, length, scale, adapter_idx in self._slices
+        ]
+        return out + torch.cat(delta_chunks, dim=-1)
+
+
+def fuse_bf16_attention(transformer, *, fuse_qkv=True):
+    """Fuse adjacent same-input BF16 attention projections (`to_qkv`, `to_kv`) across blocks."""
+    if not fuse_qkv:
+        return 0
+    fused_groups = 0
+    for block in getattr(transformer, "transformer_blocks", ()):
+        for attn_attr, fused_attr, component_names in FUSED_ATTENTION_GROUPS:
+            attn = getattr(block, attn_attr, None)
+            if attn is None or getattr(attn, fused_attr, None) is not None:
                 continue
-            if pair["A"].shape[1] != base.in_features or pair["B"].shape[0] != base.out_features:
-                raise ValueError(f"LoRA matrices for {target} do not match Linear({base.in_features}, {base.out_features})")
-            originals.append((parent, name, base))
-            setattr(
-                parent,
-                name,
-                LoRAAugmentedLinear(base, pair["A"], pair["B"], scale * pair["scale"]),
+            components = [getattr(attn, name, None) for name in component_names]
+            bases = [
+                comp.base if isinstance(comp, LoRAAugmentedLinear) else comp
+                for comp in components
+            ]
+            if not all(isinstance(base, nn.Linear) for base in bases):
+                continue
+            in_features = bases[0].in_features
+            device = bases[0].weight.device
+            dtype = bases[0].weight.dtype
+            if not all(
+                base.in_features == in_features and base.weight.device == device and base.weight.dtype == dtype
+                for base in bases
+            ):
+                continue
+            merged_weight, merged_bias = concat_linear_params(bases, allow_mixed_bias=True)
+            with torch.device("meta"):
+                base_linear = nn.Linear(
+                    in_features,
+                    merged_weight.shape[0],
+                    bias=merged_bias is not None,
+                )
+            base_linear.weight = nn.Parameter(merged_weight)
+            if merged_bias is not None:
+                base_linear.bias = nn.Parameter(merged_bias)
+            if any(isinstance(comp, LoRAAugmentedLinear) for comp in components):
+                fused = FusedLoRAAugmentedLinear(base_linear, components)
+            else:
+                fused = base_linear
+            setattr(attn, fused_attr, fused)
+            for name in component_names:
+                setattr(attn, name, None)
+            fused_groups += 1
+    if fused_groups:
+        logger.debug(f"Fused {fused_groups} BF16 attention projection groups")
+    return fused_groups
+
+
+def _resolve_owned_target(root, target):
+    parts = target.split(".")
+    is_partial_transformer = hasattr(root, "block_range") and (not root.with_input or not root.with_output)
+    if is_partial_transformer and not hasattr(root, parts[0]):
+        return None, None
+    module = root
+    for part in parts[:-1]:
+        module = module[int(part)] if part.isdigit() else getattr(module, part)
+        if isinstance(module, _ForeignBlock):
+            return None, None
+    return module, parts[-1]
+
+
+def apply_lora(root, entries):
+    """Attach LoRA adapters to matching linear layers owned by `root`."""
+    applied = 0
+    skipped = []
+    for target, pair in entries.items():
+        parent, name = _resolve_owned_target(root, target)
+        base = None if parent is None else getattr(parent, name, None)
+        if not isinstance(base, nn.Linear):
+            skipped.append(target)
+            continue
+        if pair["A"].shape[1] != base.in_features or pair["B"].shape[0] != base.out_features:
+            raise ValueError(
+                f"LoRA matrices for {target} do not match Linear({base.in_features}, {base.out_features})"
             )
-    except Exception:
-        # If anything fails partway, put every already-swapped layer back so the model
-        # is never left with only half of the adapter applied.
-        for parent, name, base in originals:
-            setattr(parent, name, base)
-        raise
+        setattr(parent, name, LoRAAugmentedLinear(base, pair["A"], pair["B"], pair["scale"]))
+        applied += 1
     if skipped:
         logger.debug(
-            f"LoRA skipped {len(skipped)} of {len(entries)} targets that this module does not hold "
+            f"LoRA skipped {len(skipped)} of {len(entries)} targets outside this module "
             f"(first: {skipped[0]})"
         )
-    if entries and not originals:
+    if entries and not applied:
         raise ValueError(
             f"LoRA matched none of its {len(entries)} targets in this module, so the adapter does not belong to it"
         )
     logger.debug(
-        f"Applied LoRA to {len(originals)} of {len(entries)} targets with scale {scale}, {len(skipped)} outside this module"
+        f"Applied LoRA to {applied} of {len(entries)} targets ({len(skipped)} outside this module)"
     )

@@ -5,7 +5,6 @@ import multiprocessing.reduction
 import os
 import tempfile
 import torch
-import torch.nn as nn
 
 from src.device_memory import BYTES_PER_GB, release_device_memory, require_device_capacity
 from src.logging_utils import get_logger
@@ -56,8 +55,50 @@ def _collect_module_storages(module):
     return raw_groups
 
 
+def _partition_module_storages(module):
+    raw_groups = _collect_module_storages(module)
+    raw_storage_count = len(raw_groups)
+    total_bytes = 0
+    nonempty = []
+    empty_keys = []
+    for storage_key, (storage, _) in raw_groups.items():
+        nbytes = storage.nbytes()
+        if nbytes == 0:
+            empty_keys.append(storage_key)
+        else:
+            nonempty.append((storage_key, nbytes))
+            total_bytes += nbytes
+    return raw_groups, raw_storage_count, total_bytes, nonempty, empty_keys
+
+
+def _plan_slabs(items):
+    """Pack physical storages into 256-byte-aligned CPU slabs up to PINNED_SLAB_BYTES."""
+    slabs = []
+    for storage_key, nbytes in sorted(items, key=lambda item: item[1], reverse=True):
+        aligned = (nbytes + PINNED_ALIGNMENT_BYTES - 1) // PINNED_ALIGNMENT_BYTES * PINNED_ALIGNMENT_BYTES
+        best_slab = None
+        best_waste = None
+        for slab in slabs:
+            if slab["used"] + aligned <= slab["capacity"]:
+                waste = slab["capacity"] - slab["used"] - aligned
+                if best_waste is None or waste < best_waste:
+                    best_slab = slab
+                    best_waste = waste
+        if best_slab is None:
+            best_slab = {
+                "used": 0,
+                "capacity": max(PINNED_SLAB_BYTES, aligned),
+                "items": [],
+            }
+            slabs.append(best_slab)
+        best_slab["items"].append((storage_key, best_slab["used"], nbytes))
+        best_slab["used"] += aligned
+    return slabs
+
+
 class SharedModuleSlabs:
     """Pack a frozen module's weights into anonymous shared-memory slabs once for all workers."""
+
     def __init__(self, fds, manifest, total_bytes, raw_storage_count):
         self._fds = list(fds)
         self.manifest = manifest
@@ -73,18 +114,7 @@ class SharedModuleSlabs:
         for buf_name, buf in module.named_buffers(recurse=True, remove_duplicate=False):
             named_targets[id(buf)] = ("buffer", buf_name)
 
-        raw_groups = _collect_module_storages(module)
-        raw_storage_count = len(raw_groups)
-        total_bytes = 0
-        nonempty = []
-        empty_keys = []
-        for storage_key, (storage, _) in raw_groups.items():
-            nbytes = storage.nbytes()
-            if nbytes == 0:
-                empty_keys.append(storage_key)
-            else:
-                nonempty.append((storage_key, nbytes))
-                total_bytes += nbytes
+        raw_groups, raw_storage_count, total_bytes, nonempty, empty_keys = _partition_module_storages(module)
 
         empty_bindings = []
         for storage_key in empty_keys:
@@ -105,7 +135,7 @@ class SharedModuleSlabs:
         fds = []
         slab_manifests = []
         try:
-            for slab_index, slab in enumerate(PinnedModuleStager._plan_slabs(nonempty)):
+            for slab_index, slab in enumerate(_plan_slabs(nonempty)):
                 size = slab["used"]
                 fd = _create_shared_fd(size, f"ltx_{name}_{slab_index}")
                 fds.append(fd)
@@ -121,12 +151,7 @@ class SharedModuleSlabs:
                             )
                             dst_view[byte_offset : byte_offset + nbytes].copy_(src_bytes)
                             for target in targets:
-                                element_size = target.element_size()
-                                if byte_offset % element_size != 0:
-                                    raise ValueError(
-                                        f"Shared slab offset {byte_offset} is not aligned for {target.dtype}."
-                                    )
-                                elem_offset = (byte_offset // element_size) + target.storage_offset()
+                                elem_offset = (byte_offset // target.element_size()) + target.storage_offset()
                                 kind, target_name = named_targets[id(target)]
                                 bindings.append(
                                     (
@@ -219,10 +244,9 @@ class _StorageGroup:
 
 
 class PinnedModuleStager:
-    """Keep frozen inference weights in pinned host RAM and stage them on GPU only during use"""
+    """Keep frozen inference weights in host RAM and stage them on GPU only during use."""
+
     def __init__(self, module, device, name, *, _shared=None):
-        if not isinstance(module, nn.Module):
-            raise TypeError(f"PinnedModuleStager expects an nn.Module, got {type(module).__name__}.")
         self.device = torch.device(device)
         self.name = name
         self.loaded = False
@@ -247,7 +271,7 @@ class PinnedModuleStager:
                     for _ in range(2)
                 ]
                 self._bounce_events = [torch.cuda.Event(), torch.cuda.Event()]
-        self._restore_masters()
+            self._restore_masters()
         logger.info(
             f"Staged {self.name} on {residency_desc}: {self.total_bytes / BYTES_PER_GB:.2f} GB "
             f"across {len(self._groups)} slab(s) (packed from {raw_storage_count} storage block(s))"
@@ -320,46 +344,10 @@ class PinnedModuleStager:
         )
         return cls(module, device, name, _shared=shared_bundle)
 
-    @staticmethod
-    def _plan_slabs(items):
-        """Pack physical storages into 256-byte-aligned CPU slabs up to PINNED_SLAB_BYTES."""
-        slabs = []
-        for storage_key, nbytes in sorted(items, key=lambda item: item[1], reverse=True):
-            aligned = (nbytes + PINNED_ALIGNMENT_BYTES - 1) // PINNED_ALIGNMENT_BYTES * PINNED_ALIGNMENT_BYTES
-            best_slab = None
-            best_waste = None
-            for slab in slabs:
-                if slab["used"] + aligned <= slab["capacity"]:
-                    waste = slab["capacity"] - slab["used"] - aligned
-                    if best_waste is None or waste < best_waste:
-                        best_slab = slab
-                        best_waste = waste
-            if best_slab is None:
-                best_slab = {
-                    "used": 0,
-                    "capacity": max(PINNED_SLAB_BYTES, aligned),
-                    "items": [],
-                }
-                slabs.append(best_slab)
-            best_slab["items"].append((storage_key, best_slab["used"], nbytes))
-            best_slab["used"] += aligned
-        return slabs
-
     @classmethod
     def _build_groups(cls, module, *, pin):
-        raw_groups = _collect_module_storages(module)
-        raw_storage_count = len(raw_groups)
+        raw_groups, raw_storage_count, total_bytes, nonempty, empty_keys = _partition_module_storages(module)
         groups = []
-        total_bytes = 0
-        nonempty = []
-        empty_keys = []
-        for storage_key, (storage, _) in raw_groups.items():
-            nbytes = storage.nbytes()
-            if nbytes == 0:
-                empty_keys.append(storage_key)
-            else:
-                nonempty.append((storage_key, nbytes))
-                total_bytes += nbytes
         for storage_key in empty_keys:
             _, targets = raw_groups.pop(storage_key)
             master = torch.empty(0, dtype=torch.uint8, device="cpu")
@@ -380,7 +368,7 @@ class PinnedModuleStager:
             groups.append(_StorageGroup(master=master, bindings=bindings))
         # Allocate and populate one slab at a time, rebinding each parameter immediately
         # so unpinned source storage can be freed before the next slab is created.
-        for slab in cls._plan_slabs(nonempty):
+        for slab in _plan_slabs(nonempty):
             master = torch.empty(slab["used"], dtype=torch.uint8, device="cpu", pin_memory=pin)
             bindings = []
             for storage_key, byte_offset, nbytes in slab["items"]:
@@ -390,12 +378,7 @@ class PinnedModuleStager:
                 )
                 master[byte_offset : byte_offset + nbytes].copy_(src_bytes)
                 for target in targets:
-                    element_size = target.element_size()
-                    if byte_offset % element_size != 0:
-                        raise ValueError(
-                            f"Pinned slab offset {byte_offset} is not aligned for {target.dtype}."
-                        )
-                    elem_offset = (byte_offset // element_size) + target.storage_offset()
+                    elem_offset = (byte_offset // target.element_size()) + target.storage_offset()
                     binding = _TensorBinding(
                         target=target,
                         dtype=target.dtype,

@@ -61,24 +61,18 @@ def to_tuple(value):
     return tuple(to_tuple(item) for item in value) if isinstance(value, list) else value
 
 
-def build_component_config(cls, folder, name, filename="config.json", key_map=None):
-    """Build a component config from the checkpoint's own config file.
-
-    Every architecture value comes from the checkpoint, so a setting its config stops
-    naming fails here rather than silently running on a value the engine invented.
-    """
+def build_component_config(cls, folder, name, filename="config.json"):
+    """Build a component config from the checkpoint's own config file."""
     path = Path(folder) / filename
     if not path.is_file():
         raise FileNotFoundError(f"Missing {name} config at {path}")
     data = json.loads(path.read_text())
-    if key_map is not None:
-        data = {key_map.get(key, key): value for key, value in data.items()}
     fields = {f.name: f for f in dataclasses.fields(cls)}
     values = {}
     for key, value in data.items():
         if key not in fields:
             continue
-        if fields[key].type is tuple and isinstance(value, list):
+        if fields[key].type in (tuple, "tuple") and isinstance(value, list):
             value = to_tuple(value)
         values[key] = value
     missing = sorted(
@@ -134,17 +128,12 @@ def load_safetensors_streaming(module, folder, name, *, keys=None, skip_prefixes
     logger.debug(f"Weights loaded for {name}: {len(loaded)} tensors ({skipped} skipped)")
 
 
-def resolve_subfolder(checkpoint_dir, candidates):
-    """Find the first existing checkpoint subfolder from a list of candidates.
-
-    Checkpoints name some components differently across versions, so callers
-    pass every known name and the first one found on disk wins.
-    """
-    for candidate in candidates:
-        folder = Path(checkpoint_dir) / candidate
-        if folder.is_dir():
-            return folder
-    raise ValueError(f"None of the candidate subfolders {candidates} exist in {checkpoint_dir}")
+def resolve_subfolder(checkpoint_dir, name):
+    """Return an existing checkpoint subfolder or raise if it is missing."""
+    folder = Path(checkpoint_dir) / name
+    if folder.is_dir():
+        return folder
+    raise ValueError(f"Checkpoint subfolder {name!r} does not exist in {checkpoint_dir}")
 
 
 def download_checkpoint(repo_id, revision, token):
@@ -167,30 +156,26 @@ def resolve_checkpoint(engine_config, checkpoint_dir=None):
 
 
 def load_model_configs(engine_config=None, checkpoint_dir=None):
-    """Read every component's architecture from the checkpoint without loading weights.
-
-    The engine reads these to decide where to cut the block stack, which it has to know
-    before either worker starts, so nothing here allocates a model.
-    """
+    """Read every component's architecture from the checkpoint without allocating weights."""
     if engine_config is None:
         engine_config = EngineConfig()
     checkpoint_dir = resolve_checkpoint(engine_config, checkpoint_dir)
     logger.debug(f"Checkpoint directory: {checkpoint_dir}")
-    transformer_dir = resolve_subfolder(checkpoint_dir, ["transformer_full"])
+    transformer_dir = resolve_subfolder(checkpoint_dir, "transformer_full")
     transformer_config = build_component_config(TransformerConfig, transformer_dir, "transformer")
-    connectors_dir = resolve_subfolder(checkpoint_dir, ["connectors"])
+    connectors_dir = resolve_subfolder(checkpoint_dir, "connectors")
     connectors_config = build_component_config(ConnectorConfig, connectors_dir, "connectors")
-    vae_dir = resolve_subfolder(checkpoint_dir, ["vae"])
+    vae_dir = resolve_subfolder(checkpoint_dir, "vae")
     vae_config = build_component_config(VideoVAEConfig, vae_dir, "vae")
-    audio_vae_dir = resolve_subfolder(checkpoint_dir, ["audio_vae"])
+    audio_vae_dir = resolve_subfolder(checkpoint_dir, "audio_vae")
     audio_vae_config = build_component_config(AudioVAEConfig, audio_vae_dir, "audio_vae")
-    vocoder_dir = resolve_subfolder(checkpoint_dir, ["vocoder"])
+    vocoder_dir = resolve_subfolder(checkpoint_dir, "vocoder")
     vocoder_config = build_component_config(VocoderConfig, vocoder_dir, "vocoder")
-    duration_head_dir = checkpoint_dir / "duration_head"
+    duration_head_dir = resolve_subfolder(checkpoint_dir, "duration_head")
     duration_head_config = build_component_config(DurationHeadConfig, duration_head_dir, "duration_head")
-    upsampler_dir = checkpoint_dir / "latent_upsampler"
+    upsampler_dir = resolve_subfolder(checkpoint_dir, "latent_upsampler")
     upsampler_config = build_component_config(UpsamplerConfig, upsampler_dir, "upsampler")
-    scheduler_dir = resolve_subfolder(checkpoint_dir, ["scheduler"])
+    scheduler_dir = resolve_subfolder(checkpoint_dir, "scheduler")
     scheduler_config = build_component_config(
         SchedulerConfig, scheduler_dir, "scheduler", filename="scheduler_config.json"
     )

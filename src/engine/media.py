@@ -1,4 +1,3 @@
-import contextlib
 import dataclasses
 from pathlib import Path
 import queue
@@ -16,7 +15,7 @@ PINNED_POOL_LIMIT = 2
 @dataclasses.dataclass
 class WriteJob:
     """Decoded CPU arrays queued for muxing and atomic disk write off the GPU compute path."""
-    request: int
+    request_id: int
     output_name: str
     video_frames: object
     audio_samples: object
@@ -68,56 +67,84 @@ class PinnedOutputPool:
                     break
 
 
-def copy_decoded_to_host(video, audio, stream, pinned_pool, *, ready_event=None):
-    """Quantize decoded GPU video/audio tensors in place and copy them to host numpy arrays."""
-    video_buf = None
-    audio_buf = None
+def _quantize_video_uint8(video):
+    return (
+        video[0]
+        .detach()
+        .clamp_(-1.0, 1.0)
+        .add_(1.0)
+        .mul_(127.5)
+        .to(torch.uint8)
+        .permute(1, 2, 3, 0)
+        .contiguous()
+    )
+
+
+def _quantize_audio_int16(audio):
+    return (
+        audio[0]
+        .detach()
+        .float()
+        .clamp_(-1.0, 1.0)
+        .mul_(32767.0)
+        .to(torch.int16)
+        .contiguous()
+    )
+
+
+def _copy_to_host(stream, entries, *, ready_event=None):
+    """Quantize GPU tensors and copy them into pinned host buffers on `stream`."""
+    if ready_event is not None:
+        stream.wait_event(ready_event)
+    acquired = []
+    hosts = []
     try:
-        if stream is not None and ready_event is not None:
-            stream.wait_event(ready_event)
-        scope = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
-        with scope:
-            video_uint8 = (
-                video[0]
-                .detach()
-                .clamp_(-1.0, 1.0)
-                .add_(1.0)
-                .mul_(127.5)
-                .to(torch.uint8)
-                .permute(1, 2, 3, 0)
-                .contiguous()
-            )
-            del video
-            audio_int16 = (
-                audio[0]
-                .detach()
-                .float()
-                .clamp_(-1.0, 1.0)
-                .mul_(32767.0)
-                .to(torch.int16)
-                .contiguous()
-            )
-            del audio
-            if stream is not None:
-                video_buf = pinned_pool.acquire_video(video_uint8.numel())
-                audio_buf = pinned_pool.acquire_audio(audio_int16.numel())
-                video_host = video_buf[: video_uint8.numel()].view(video_uint8.shape)
-                audio_host = audio_buf[: audio_int16.numel()].view(audio_int16.shape)
-                video_host.copy_(video_uint8, non_blocking=True)
-                audio_host.copy_(audio_int16, non_blocking=True)
-                copy_done = torch.cuda.Event()
-                copy_done.record(stream)
-                del video_uint8, audio_int16
-                copy_done.synchronize()
-                return video_host.numpy(), audio_host.numpy(), video_buf, audio_buf
-            video_frames = video_uint8.cpu().numpy()
-            audio_samples = audio_int16.cpu().numpy()
-            del video_uint8, audio_int16
-            return video_frames, audio_samples, None, None
+        with torch.cuda.stream(stream):
+            for index, (tensor, quantize_fn, acquire_fn, release_fn) in enumerate(entries):
+                quantized = quantize_fn(tensor)
+                entries[index] = None
+                del tensor
+                buf = acquire_fn(quantized.numel())
+                acquired.append((release_fn, buf))
+                host = buf[: quantized.numel()].view(quantized.shape)
+                host.copy_(quantized, non_blocking=True)
+                hosts.append(host)
+                del quantized
+            copy_done = torch.cuda.Event()
+            copy_done.record(stream)
+        copy_done.synchronize()
+        return [host.numpy() for host in hosts], [buf for _, buf in acquired]
     except BaseException:
-        pinned_pool.release_video(video_buf)
-        pinned_pool.release_audio(audio_buf)
+        for release_fn, buf in acquired:
+            release_fn(buf)
         raise
+
+
+def copy_video_to_host(video, stream, pinned_pool):
+    """Quantize a decoded GPU video tensor in place and copy it to a pinned host buffer."""
+    entries = [(video, _quantize_video_uint8, pinned_pool.acquire_video, pinned_pool.release_video)]
+    del video
+    arrays, buffers = _copy_to_host(stream, entries)
+    return arrays[0], buffers[0]
+
+
+def copy_audio_to_host(audio, stream, pinned_pool):
+    """Quantize a decoded GPU audio tensor in place and copy it to a pinned host buffer."""
+    entries = [(audio, _quantize_audio_int16, pinned_pool.acquire_audio, pinned_pool.release_audio)]
+    del audio
+    arrays, buffers = _copy_to_host(stream, entries)
+    return arrays[0], buffers[0]
+
+
+def copy_decoded_to_host(video, audio, stream, pinned_pool, *, ready_event=None):
+    """Quantize decoded GPU video/audio tensors in place and copy them to pinned host buffers."""
+    entries = [
+        (video, _quantize_video_uint8, pinned_pool.acquire_video, pinned_pool.release_video),
+        (audio, _quantize_audio_int16, pinned_pool.acquire_audio, pinned_pool.release_audio),
+    ]
+    del video, audio
+    arrays, buffers = _copy_to_host(stream, entries, ready_event=ready_event)
+    return arrays[0], arrays[1], buffers[0], buffers[1]
 
 
 def write_media_files(results_dir, request_id, output_name, video_frames, audio_samples, frame_rate, audio_sample_rate):

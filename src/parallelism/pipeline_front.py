@@ -2,12 +2,11 @@ import dataclasses
 from typing import Optional
 import torch
 
-from src.cache import PromptEmbeddingCache, ResidualCache
+from src.cache import CACHE_EXHAUSTED_EPOCH, PromptEmbeddingCache, ResidualCache
 from src.logging_utils import get_logger
-from src.model.attention_backend import stage_backends
 from src.model.lora import lora_strength
-from src.model.pipeline import pack_audio_latents, pack_video_latents, stage_one_timesteps
-from src.parallelism.plan import stage2_settings, stg_pass_after_decision
+from src.model.pipeline import stage_one_timesteps
+from src.parallelism.plan import stage2_settings
 from src.parallelism.runtime import ExecutionRuntime, ExecutionState
 from src.profiling import end_step
 
@@ -16,6 +15,7 @@ logger = get_logger(__name__)
 
 @dataclasses.dataclass
 class FrontLane(ExecutionState):
+    queue: list
     prompt_embeds: torch.Tensor
     audio_prompt_embeds: torch.Tensor
     attention_mask: Optional[torch.Tensor]
@@ -31,6 +31,7 @@ class FrontLane(ExecutionState):
 
 class FrontHalf(ExecutionRuntime):
     """The pipeline components on the first GPU: text encoding, conditioning, and leading blocks."""
+
     def __init__(
         self,
         model_config,
@@ -43,7 +44,11 @@ class FrontHalf(ExecutionRuntime):
         device,
         dtype,
         split,
-        lora_installed,
+        vae,
+        audio_vae,
+        vocoder,
+        *,
+        text_encoder_stager=None,
     ):
         super().__init__(
             model_config,
@@ -52,12 +57,15 @@ class FrontHalf(ExecutionRuntime):
             device,
             dtype,
             split,
-            lora_installed,
             duration_head=duration_head,
         )
         self.tokenizer = tokenizer
         self.text_encoder = text_encoder
+        self.text_encoder_stager = text_encoder_stager
         self.connectors = connectors
+        self.vae = vae
+        self.audio_vae = audio_vae
+        self.vocoder = vocoder
         self.prompt_cache = PromptEmbeddingCache()
 
     @torch.no_grad()
@@ -72,6 +80,7 @@ class FrontHalf(ExecutionRuntime):
             text_encoder=self.text_encoder,
             connectors=self.connectors,
             prompt_cache=self.prompt_cache,
+            text_encoder_stager=self.text_encoder_stager,
         )
         settings = dataclasses.replace(settings, duration_seconds=prompts.duration_seconds)
         video_grid = self.geometry.video_grid(settings)
@@ -81,24 +90,8 @@ class FrontHalf(ExecutionRuntime):
             f"latent ({video_grid.latent_frames}, {video_grid.latent_height}, {video_grid.latent_width}), "
             f"{video_grid.tokens} video tokens, {audio_grid.tokens} audio tokens"
         )
-        patch_size = self.geometry.transformer_patch_size
-        patch_size_t = self.geometry.transformer_patch_size_t
-        shape = (
-            1,
-            self.geometry.latent_channels,
-            video_grid.latent_frames,
-            video_grid.latent_height,
-            video_grid.latent_width,
-        )
-        ref_token_mask = None
-        noise = torch.randn(shape, generator=generator, device=device, dtype=torch.float32)
-        latents = pack_video_latents(noise, patch_size, patch_size_t)
-        if settings.image_path:
-            ref_token_mask = self._ref_token_mask(video_grid)
-        audio_shape = (1, self.geometry.audio_latent_channels, audio_grid.frames, audio_grid.mel_bins)
-        audio_latents = pack_audio_latents(
-            torch.randn(audio_shape, generator=generator, device=device, dtype=torch.float32)
-        )
+        latents, audio_latents = self._pack_initial_noise(video_grid, audio_grid, generator)
+        ref_token_mask = self._ref_token_mask(video_grid) if settings.image_path else None
         cache = None
         if self.plan.cache_start > 0:
             cache = ResidualCache(
@@ -149,9 +142,8 @@ class FrontHalf(ExecutionRuntime):
                 f"but its grid needs {expected}."
             )
         tokens = tokens.to(device=self.device, dtype=torch.float32)
-        strength = lane.settings.image_strength
-        lane.latents[:, : expected[0]] = (
-            strength * tokens.unsqueeze(0) + (1 - strength) * lane.latents[:, : expected[0]]
+        self._blend_reference_tokens(
+            lane.latents, tokens.unsqueeze(0), expected[0], lane.settings.image_strength
         )
 
     def state_payload(self, lane):
@@ -165,37 +157,8 @@ class FrontHalf(ExecutionRuntime):
     @torch.no_grad()
     def execute_pass(self, lane, plan):
         """Build one pass's model input, run this GPU's blocks, and return what to send."""
-        timestep = lane.timesteps[lane.step_index]
-        batch = plan.batch
-        if plan.name == "cfg":
-            prompt_embeds = lane.prompt_embeds
-            audio_prompt_embeds = lane.audio_prompt_embeds
-            attention_mask = lane.attention_mask
-        else:
-            prompt_embeds = lane.pos_prompt_embeds
-            audio_prompt_embeds = lane.pos_audio_prompt_embeds
-            attention_mask = lane.pos_attention_mask
-        latent_model_input = torch.cat([lane.latents] * batch).to(self.dtype)
-        audio_model_input = torch.cat([lane.audio_latents] * batch).to(self.dtype)
-        timestep = timestep.expand(batch)
-        video_timestep = self._video_timestep(
-            timestep, lane.stage_settings.image_strength, lane.ref_token_mask is not None
-        )
-        with lora_strength(self._adapter_strength(lane)), stage_backends(self._backend_stage(lane)):
-            hidden_states, audio_hidden_states, conditioning = self.transformer.run_input(
-                latent_model_input,
-                audio_model_input,
-                timestep=video_timestep,
-                audio_timestep=timestep,
-                sigma=timestep,
-                encoder_hidden_states=prompt_embeds,
-                audio_encoder_hidden_states=audio_prompt_embeds,
-                encoder_attention_mask=attention_mask,
-                audio_encoder_attention_mask=attention_mask,
-                video_keyframes_mask=lane.keyframes_mask,
-                use_cross_timestep=True,
-                prompts_projected=True,
-            )
+        with lora_strength(self._adapter_strength(lane)):
+            hidden_states, audio_hidden_states, conditioning = self._run_pass_input(lane, plan)
             reuse = None if plan.cached else False
             hidden_states, audio_hidden_states, reuse = self._blocks(
                 lane,
@@ -212,51 +175,45 @@ class FrontHalf(ExecutionRuntime):
         if not plan.cached:
             return False, -1, payload, constant
         reuse = bool(reuse)
-        epoch = lane.cache.residual_step(plan.name) if reuse else -1
+        epoch = (
+            lane.cache.residual_step(plan.name)
+            if reuse
+            else (CACHE_EXHAUSTED_EPOCH if lane.cache.is_exhausted else -1)
+        )
         return reuse, epoch, payload, constant
 
     def finish_pass(self, lane, plan, reuse):
         self._pop_plan(lane, plan)
         if plan.cached:
             lane.step_reuse = reuse
-        if plan.name == "cfg":
-            if lane.step_reuse:
-                lane.queue.clear()
-            else:
-                follow = stg_pass_after_decision(lane.passes, reuse)
-                if follow is not None and follow.needs_front:
-                    lane.queue.insert(0, follow)
+        if plan.name == "cfg" and lane.step_reuse:
+            lane.queue.clear()
 
     @torch.no_grad()
     def adopt_step_latents(self, lane, video, audio):
-        """Take a step's latents from the second GPU, or report that the stage just ended."""
+        """Take a step's latents from the second GPU and advance to the next step."""
         self._adopt_latents(lane, video, audio, "step")
         end_step(lane.lane)
         lane.step_index += 1
         if lane.step_index >= len(lane.timesteps):
-            if lane.cache is not None:
-                lane.cache.reset("end of stage 1")
-            return True
+            raise RuntimeError(
+                f"Request {lane.request_id} received unexpected terminal latents for stage "
+                f"{lane.stage + 1} step {lane.step_index - 1}."
+            )
         self.begin_step(lane)
-        return False
 
     @torch.no_grad()
     def transition(self, lane):
         """Turn a finished coarse stage into the refinement stage."""
         end_step(lane.lane)
         if lane.cache is not None:
-            lane.cache.reset("end of stage 1")
+            lane.cache.reset(f"end of stage {lane.stage + 1}")
         settings = lane.settings
         stage_settings = stage2_settings(settings)
         refined = lane.video_grid.refined()
         lane.stage = 1
         lane.stage_settings = stage_settings
-        lane.prompt_embeds = lane.pos_prompt_embeds = lane.stage2_prompt_embeds
-        lane.audio_prompt_embeds = lane.pos_audio_prompt_embeds = lane.stage2_audio_prompt_embeds
-        lane.attention_mask = lane.pos_attention_mask = lane.stage2_attention_mask
-        lane.stage2_prompt_embeds = None
-        lane.stage2_audio_prompt_embeds = None
-        lane.stage2_attention_mask = None
+        self._swap_stage2_prompts(lane)
         lane.passes = self._stage_passes(stage_settings, None)
         lane.queue = []
         lane.step_reuse = False
@@ -276,3 +233,9 @@ class FrontHalf(ExecutionRuntime):
         """Take the refinement stage's starting latents from the second GPU."""
         self._adopt_latents(lane, video, audio, "refinement")
         self.begin_step(lane)
+
+    def decode_video(self, payload):
+        return self.decode_video_latents(self.vae, payload)
+
+    def decode_audio(self, payload):
+        return self.decode_audio_latents(self.audio_vae, self.vocoder, payload)

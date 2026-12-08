@@ -1,5 +1,5 @@
-import contextlib
 import importlib
+import importlib.metadata
 import json
 import platform
 import sys
@@ -17,7 +17,6 @@ logger = get_logger(__name__)
 # because the paths differ in sequence length, key width and whether a mask is present.
 VIDEO_SELF = "video_self"
 VIDEO_TEXT = "video_text"
-AUDIO_TEXT = "audio_text"
 SHARED = "shared"
 SDPA = "sdpa"
 CUDNN = "cudnn"
@@ -54,8 +53,8 @@ PREPARE_COMMAND = "uv run python -m scripts.prepare_attention"
 WHEEL_DIR = Path(__file__).resolve().parents[2] / "vendor" / "wheels"
 MANIFEST_NAME = "manifest.json"
 
-_stage = "stage1"
 _cached_sage_kernel = None
+
 
 def environment_identity():
     return {
@@ -73,22 +72,8 @@ def read_manifest():
     return json.loads(path.read_text())
 
 
-@contextlib.contextmanager
-def stage_backends(stage):
-    """Run the enclosed denoising stage with the backends that stage is configured for."""
-    global _stage
-    if stage not in ("stage1", "stage2"):
-        raise ValueError(f"Expected 'stage1' or 'stage2', got {stage!r}")
-    previous = _stage
-    _stage = stage
-    try:
-        yield
-    finally:
-        _stage = previous
-
-
 def resolve_backend(role):
-    """The backend a role runs on, given the stage the denoising loop is in."""
+    """Return the attention backend policy for a given attention role."""
     if role == VIDEO_SELF:
         return SAGE
     if role == VIDEO_TEXT:
@@ -152,8 +137,15 @@ def sage_attention(query, key, value, attn_mask=None):
     return sage_attention_op(query, key, value)
 
 
+def _installed_sage_version():
+    try:
+        return importlib.metadata.version(SAGE_MODULE)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
 def sage_kernel():
-    """The installed kernel, refusing a package that does not export it"""
+    """The installed kernel, refusing a package that does not export it."""
     global _cached_sage_kernel
     if _cached_sage_kernel is not None:
         return _cached_sage_kernel
@@ -167,7 +159,7 @@ def sage_kernel():
     kernel = getattr(module, SAGE_KERNEL, None)
     if kernel is None:
         raise RuntimeError(
-            f"{SAGE_MODULE} {getattr(module, '__version__', 'unknown')} does not export "
+            f"{SAGE_MODULE} {_installed_sage_version()} does not export "
             f"{SAGE_KERNEL}; rebuild it with `{PREPARE_COMMAND} --force`."
         )
     _cached_sage_kernel = kernel
@@ -175,16 +167,13 @@ def sage_kernel():
 
 
 def verify_attention_backends(device):
-    """Prove the pinned kernels run on this device, before any weights are loaded.
-    Neither video self-attention nor video-to-text attention has a fallback.
-    """
+    """Prove the pinned kernels run on this CUDA device before any weights are loaded."""
     device = torch.device(device)
     if device.type != "cuda":
-        logger.warning(
-            f"Attention verification skipped on {device}: the SageAttention kernel is CUDA-only "
-            "and every path runs on PyTorch's attention without it"
+        raise RuntimeError(
+            f"Attention backend verification requires a CUDA device, got {device}; "
+            "video self-attention and video-to-text attention have no CPU fallback."
         )
-        return {"device": str(device), "verified": False, "reason": "device is not CUDA"}
 
     capability = torch.cuda.get_device_capability(device)
     if capability != SAGE_COMPUTE_CAPABILITY:
@@ -194,9 +183,9 @@ def verify_attention_backends(device):
             f"{capability[0]}.{capability[1]}. Rebuild the wheel with `{PREPARE_COMMAND} --force`."
         )
 
-    manifest = _verified_manifest()
+    _verified_manifest()
     sage_kernel()
-    module = importlib.import_module(SAGE_MODULE)
+    sage_version = _installed_sage_version()
     batch, heads, tokens, head_dim = SAGE_VERIFICATION_SHAPE
     query = torch.randn(
         (batch, tokens, heads * head_dim), device=device, dtype=torch.bfloat16
@@ -216,11 +205,6 @@ def verify_attention_backends(device):
             f"{SAGE_KERNEL} returned {tuple(output.shape)}, expected "
             f"{SAGE_VERIFICATION_SHAPE}"
         )
-    if not output.is_contiguous():
-        raise RuntimeError(
-            f"{SAGE_KERNEL} returned non-contiguous output strides {tuple(output.stride())}; "
-            "its fake kernel requires contiguous output."
-        )
     difference = (output.float() - reference.float()).abs()
     relative_error = float(
         difference.mean() / reference.float().abs().mean().clamp_min(1e-8)
@@ -233,19 +217,15 @@ def verify_attention_backends(device):
         )
 
     masked = _verify_masked_attention(device)
-    logger.info(
-        f"Verified {SAGE_MODULE} {getattr(module, '__version__', 'unknown')} on {device}: "
-        f"relative error {relative_error:.6f} against PyTorch attention"
-    )
-    logger.info(
-        f"Verified cuDNN attention on {device}: relative error {masked:.6f} against PyTorch attention"
+    logger.debug(
+        f"Verified {SAGE_MODULE} {sage_version} on {device}: "
+        f"relative error {relative_error:.6f}; cuDNN attention relative error {masked:.6f}"
     )
     return {
         "device": str(device),
         "verified": True,
         "kernel": SAGE_KERNEL,
-        "version": getattr(module, "__version__", "unknown"),
-        "manifest_built_at_utc": manifest["built_at_utc"],
+        "version": sage_version,
         "relative_error": round(relative_error, 8),
     }
 

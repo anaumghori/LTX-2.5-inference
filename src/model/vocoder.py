@@ -39,27 +39,20 @@ def kaiser_sinc_filter1d(cutoff, half_width, kernel_size):
 
 class DownSample1d(nn.Module):
     """Low-pass filter a signal before reducing its sampling rate."""
-    def __init__(self, ratio=2, kernel_size=None, use_padding=True, padding_mode="replicate", persistent=True):
+
+    def __init__(self, ratio=2, kernel_size=None, persistent=True):
         super().__init__()
         self.ratio = ratio
         self.kernel_size = kernel_size or int(6 * ratio // 2) * 2
         self.pad_left = self.kernel_size // 2 + (self.kernel_size % 2) - 1
         self.pad_right = self.kernel_size // 2
-        self.use_padding = use_padding
-        self.padding_mode = padding_mode
-        # The cutoff sits at the Nyquist frequency of the decimated signal, so
-        # frequencies that would alias are filtered out before the stride drops samples.
-        cutoff = 0.5 / ratio
-        half_width = 0.6 / ratio
-        low_pass_filter = kaiser_sinc_filter1d(cutoff, half_width, self.kernel_size)
+        # Filter frequencies above the decimated Nyquist limit before strided subsampling.
+        low_pass_filter = kaiser_sinc_filter1d(0.5 / ratio, 0.6 / ratio, self.kernel_size)
         self.register_buffer("filter", low_pass_filter.view(1, 1, self.kernel_size), persistent=persistent)
 
     def forward(self, x):
         num_channels = x.shape[1]
-        if self.use_padding:
-            x = F.pad(x, (self.pad_left, self.pad_right), mode=self.padding_mode)
-        # Apply the shared filter to each channel independently with grouped
-        # convolution, which leaves the channel count unchanged.
+        x = F.pad(x, (self.pad_left, self.pad_right), mode="replicate")
         return F.conv1d(x, self.filter.expand(num_channels, -1, -1), stride=self.ratio, groups=num_channels)
 
 
@@ -105,40 +98,27 @@ class UpSample1d(nn.Module):
 
 class SnakeBeta(nn.Module):
     """Apply a periodic activation with learned sine-based adjustments."""
-    def __init__(self, channels, alpha=1.0, eps=1e-9, trainable_params=True, logscale=True, use_beta=True):
+
+    def __init__(self, channels, eps=1e-9, use_beta=True):
         super().__init__()
         self.eps = eps
-        self.logscale = logscale
         self.use_beta = use_beta
-        self.alpha = nn.Parameter(torch.zeros(channels) if self.logscale else torch.ones(channels) * alpha)
-        self.alpha.requires_grad = trainable_params
+        self.alpha = nn.Parameter(torch.zeros(channels))
         if use_beta:
-            self.beta = nn.Parameter(torch.zeros(channels) if self.logscale else torch.ones(channels) * alpha)
-            self.beta.requires_grad = trainable_params
+            self.beta = nn.Parameter(torch.zeros(channels))
 
     def forward(self, hidden_states, channel_dim=1):
         broadcast_shape = [1] * hidden_states.ndim
         broadcast_shape[channel_dim] = -1
-        alpha = self.alpha.view(broadcast_shape)
-        if self.use_beta:
-            beta = self.beta.view(broadcast_shape)
-        # Alpha and beta are stored in log scale so they stay positive after training.
-        # Exponentiating here recovers the actual frequencies and amplitudes.
-        if self.logscale:
-            alpha = torch.exp(alpha)
-            if self.use_beta:
-                beta = torch.exp(beta)
-        amplitude = beta if self.use_beta else alpha
-        # The sine-squared term adds a bounded periodic offset that shrinks as the
-        # learned amplitude grows, so each channel controls how much oscillation it adds.
-        hidden_states = hidden_states + (1.0 / (amplitude + self.eps)) * torch.sin(hidden_states * alpha).pow(2)
-        return hidden_states
+        # Stored in log scale so frequencies and amplitudes remain positive.
+        alpha = torch.exp(self.alpha.view(broadcast_shape))
+        amplitude = torch.exp(self.beta.view(broadcast_shape)) if self.use_beta else alpha
+        return hidden_states + (1.0 / (amplitude + self.eps)) * torch.sin(hidden_states * alpha).pow(2)
 
 
 class AntiAliasedActivation1d(nn.Module):
-    """Apply an activation at a higher sampling rate to reduce aliasing.
-    The signal is upsampled before the activation and downsampled afterward.
-    """
+    """Apply an activation at a higher sampling rate to reduce aliasing."""
+
     def __init__(self, act, ratio=2, kernel_size=12):
         super().__init__()
         self.upsample = UpSample1d(ratio=ratio, kernel_size=kernel_size)
@@ -151,10 +131,21 @@ class AntiAliasedActivation1d(nn.Module):
         return self.downsample(x)
 
 
+def _build_vocoder_activation(channels, act_fn, leaky_relu_negative_slope, antialias, antialias_ratio, antialias_kernel_size):
+    if act_fn == "snakebeta":
+        act = SnakeBeta(channels, use_beta=True)
+    elif act_fn == "snake":
+        act = SnakeBeta(channels, use_beta=False)
+    else:
+        act = nn.LeakyReLU(negative_slope=leaky_relu_negative_slope)
+    if antialias:
+        return AntiAliasedActivation1d(act, ratio=antialias_ratio, kernel_size=antialias_kernel_size)
+    return act
+
+
 class VocoderResBlock(nn.Module):
-    """Refine a signal using dilated convolutions and residual connections.
-    Each convolution pair is applied sequentially and its output is added to the running signal.
-    """
+    """Refine a signal using dilated convolutions and residual connections."""
+
     def __init__(
         self,
         channels,
@@ -169,7 +160,6 @@ class VocoderResBlock(nn.Module):
         padding_mode="same",
     ):
         super().__init__()
-        self.dilations = dilations
         self.convs1 = nn.ModuleList([
             nn.Conv1d(
                 channels,
@@ -181,17 +171,12 @@ class VocoderResBlock(nn.Module):
             )
             for dilation in dilations
         ])
-        self.acts1 = nn.ModuleList()
-        for _ in range(len(self.convs1)):
-            if act_fn == "snakebeta":
-                act = SnakeBeta(channels, use_beta=True)
-            elif act_fn == "snake":
-                act = SnakeBeta(channels, use_beta=False)
-            else:
-                act = nn.LeakyReLU(negative_slope=leaky_relu_negative_slope)
-            if antialias:
-                act = AntiAliasedActivation1d(act, ratio=antialias_ratio, kernel_size=antialias_kernel_size)
-            self.acts1.append(act)
+        self.acts1 = nn.ModuleList([
+            _build_vocoder_activation(
+                channels, act_fn, leaky_relu_negative_slope, antialias, antialias_ratio, antialias_kernel_size
+            )
+            for _ in range(len(self.convs1))
+        ])
         self.convs2 = nn.ModuleList([
             nn.Conv1d(
                 channels,
@@ -203,17 +188,12 @@ class VocoderResBlock(nn.Module):
             )
             for _ in range(len(dilations))
         ])
-        self.acts2 = nn.ModuleList()
-        for _ in range(len(self.convs2)):
-            if act_fn == "snakebeta":
-                act = SnakeBeta(channels, use_beta=True)
-            elif act_fn == "snake":
-                act = SnakeBeta(channels, use_beta=False)
-            else:
-                act = nn.LeakyReLU(negative_slope=leaky_relu_negative_slope)
-            if antialias:
-                act = AntiAliasedActivation1d(act, ratio=antialias_ratio, kernel_size=antialias_kernel_size)
-            self.acts2.append(act)
+        self.acts2 = nn.ModuleList([
+            _build_vocoder_activation(
+                channels, act_fn, leaky_relu_negative_slope, antialias, antialias_ratio, antialias_kernel_size
+            )
+            for _ in range(len(self.convs2))
+        ])
 
     def forward(self, x):
         for dilated_activation, dilated_conv, refinement_activation, refinement_conv in zip(self.acts1, self.convs1, self.acts2, self.convs2):
@@ -247,8 +227,6 @@ class VocoderGenerator(nn.Module):
         super().__init__()
         self.num_upsample_layers = len(upsample_kernel_sizes)
         self.resnets_per_upsample = len(resnet_kernel_sizes)
-        self.out_channels = out_channels
-        self.total_upsample_factor = math.prod(upsample_factors)
         self.act_fn = act_fn
         self.leaky_relu_negative_slope = leaky_relu_negative_slope
         self.final_act_fn = final_act_fn
@@ -265,7 +243,7 @@ class VocoderGenerator(nn.Module):
         self.upsamplers = nn.ModuleList()
         self.resnets = nn.ModuleList()
         input_channels = hidden_channels
-        for i, (stride, kernel_size) in enumerate(zip(upsample_factors, upsample_kernel_sizes)):
+        for stride, kernel_size in zip(upsample_factors, upsample_kernel_sizes):
             output_channels = input_channels // 2
             self.upsamplers.append(
                 nn.ConvTranspose1d(
@@ -276,11 +254,11 @@ class VocoderGenerator(nn.Module):
                     padding=(kernel_size - stride) // 2,
                 )
             )
-            for kernel_size, dilations in zip(resnet_kernel_sizes, resnet_dilations):
+            for r_kernel_size, dilations in zip(resnet_kernel_sizes, resnet_dilations):
                 self.resnets.append(
                     VocoderResBlock(
                         channels=output_channels,
-                        kernel_size=kernel_size,
+                        kernel_size=r_kernel_size,
                         dilations=dilations,
                         act_fn=act_fn,
                         leaky_relu_negative_slope=leaky_relu_negative_slope,
@@ -290,10 +268,11 @@ class VocoderGenerator(nn.Module):
                     )
                 )
             input_channels = output_channels
-        if act_fn == "snakebeta" or act_fn == "snake":
-            act_out = SnakeBeta(channels=output_channels, use_beta=True)
-            self.act_out = AntiAliasedActivation1d(act_out, ratio=antialias_ratio, kernel_size=antialias_kernel_size)
-        elif act_fn == "leaky_relu":
+        if act_fn in ("snakebeta", "snake"):
+            self.act_out = _build_vocoder_activation(
+                output_channels, act_fn, leaky_relu_negative_slope, antialias, antialias_ratio, antialias_kernel_size
+            )
+        else:
             self.act_out = nn.LeakyReLU()
         self.conv_out = nn.Conv1d(output_channels, out_channels, 7, stride=1, padding=3, bias=final_bias)
 
@@ -429,7 +408,7 @@ class Vocoder(nn.Module):
 
     def forward(self, mel_spec):
         x = self.vocoder(mel_spec)
-        batch_size, num_channels, num_samples = x.shape
+        _, num_channels, num_samples = x.shape
         # The spectrum analysis below steps by whole hops, so pad the base waveform up
         # to a hop multiple. The padding is trimmed from the final output below.
         remainder = num_samples % self.hop_length

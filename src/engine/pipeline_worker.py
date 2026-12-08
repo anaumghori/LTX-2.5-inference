@@ -1,5 +1,4 @@
 import collections
-import contextlib
 import dataclasses
 from datetime import timedelta
 import faulthandler
@@ -13,24 +12,36 @@ import torch.distributed as dist
 
 from src.config import EngineConfig
 from src.device_memory import device_memory, release_device_memory
-from src.engine.media import PinnedOutputPool, WriteJob, copy_decoded_to_host, write_media_files
+from src.engine.media import PinnedOutputPool, WriteJob, copy_audio_to_host, copy_video_to_host, write_media_files
 from src.engine.protocol import (
     FIRST_SEQ,
     KIND_ABORT,
+    KIND_DECODE,
     KIND_LATENTS,
     KIND_PASS,
     KIND_REF_TOKENS,
     KIND_STATE,
     MessageHeader,
-    WakeSignal,
+    PACK_ALIGN_BYTES,
+    PackedBufferPool,
+    VERSION,
     post_recv,
     post_send,
 )
+from src.engine.worker_utils import (
+    IDLE_SLEEP_SECONDS,
+    STALL_CHECK_SECONDS,
+    STALL_EXIT_CODE,
+    WakeSignal,
+    configure_worker_threads,
+    receive_control,
+    verify_and_log_attention,
+)
 from src.logging_utils import get_logger
-from src.model.attention_backend import verify_attention_backends
 from src.model.common import default_float_dtype
 from src.model.weights import load_model_configs
 from src.parallelism.plan import PipelineSplit
+from src.parallelism.runtime import DecodePayload
 from src.parallelism.weights import load_back_half, load_front_half
 from src.profiling import (
     begin_image_encoding,
@@ -45,14 +56,10 @@ logger = get_logger(__name__)
 
 # How long a cancelled worker waits for the other worker's abort before releasing anyway.
 CANCEL_GRACE_SECONDS = 2.0
-# Fallback wait interval for deadline checks when control/peer/background pipes are quiet.
-IDLE_SLEEP_SECONDS = 0.05
 # Bounded wait for in-flight NCCL sends to complete during clean shutdown.
 CLEAN_SHUTDOWN_DRAIN_SECONDS = 2.0
-# How often the stall watchdog looks for movement, and the status a stalled worker exits with.
-STALL_CHECK_SECONDS = 5.0
-STALL_EXIT_CODE = 4
-RETIRED_REQUESTS = 4
+# Maximum seconds completed latents wait behind active denoising lanes before decoding runs.
+DECODE_MAX_WAIT_SECONDS = 5.0
 
 
 @dataclasses.dataclass
@@ -70,7 +77,7 @@ class PipelineWorkerConfig:
 
 def pipeline_worker_main(connection, peer_connection, config):
     """Entry point of a pipeline worker process."""
-    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", max(1, (os.cpu_count() or 4) // 4))))
+    configure_worker_threads(4)
     try:
         worker = (
             FrontWorker(connection, peer_connection, config)
@@ -94,7 +101,7 @@ def pipeline_worker_main(connection, peer_connection, config):
 @dataclasses.dataclass
 class _DecodeJob:
     """One finished request's latents queued for off-lane GPU decoding."""
-    request: int
+    request_id: int
     payload: object
     output_name: str
     started: float
@@ -126,6 +133,8 @@ class _Lane:
         self.abort_sent = False
         self.abort_deadline = 0.0
         self.wait_since = 0.0
+        for transfer in self.inbox:
+            transfer.release()
         self.inbox.clear()
 
 
@@ -140,7 +149,19 @@ class _Worker:
         self.dtype = torch.bfloat16
         self.peer = 1 - config.rank
         self.lanes = {index: _Lane(index) for index in range(config.engine_config.lane_count)}
+        pool_limit = max(4, config.engine_config.lane_count * 2)
+        self.send_stream = None
         self.recv_stream = None
+        self.send_pool = PackedBufferPool(self.device, max_buffers=pool_limit)
+        self.recv_pool = PackedBufferPool(self.device, max_buffers=pool_limit)
+        self._packed_messages_sent = 0
+        self._logical_tensors_sent = 0
+        self._nccl_ops_sent = 0
+        self._packed_bytes_sent = 0
+        self._packed_messages_received = 0
+        self._logical_tensors_received = 0
+        self._nccl_ops_received = 0
+        self._packed_bytes_received = 0
         self._received_queue = queue.SimpleQueue()
         self._main_wake = WakeSignal()
         self._recv_stop = WakeSignal()
@@ -150,8 +171,26 @@ class _Worker:
         self.outbound_seq = FIRST_SEQ
         self.inbound_seq = FIRST_SEQ - 1
         self.retired = []
+        self._max_retired = max(4, config.engine_config.lane_count * 2)
         self.running = True
         self.last_progress = time.monotonic()
+        self.runtime = None
+        self.decode_stream = None
+        self.decode_queue = queue.SimpleQueue()
+        self.write_queue = queue.SimpleQueue()
+        self.completed_jobs = queue.SimpleQueue()
+        self._decode_cond = threading.Condition()
+        self._pending_decodes = 0
+        self._decode_queued_times = collections.deque()
+        self._decode_active = False
+        self._decode_yield_requested = False
+        self._decode_stopping = False
+        self._active_denoise_lanes = 0
+        self._main_gpu_idle_event = None
+        self._inflight_decodes = 0
+        self._pinned_pool = PinnedOutputPool()
+        self.decode_thread = None
+        self.write_thread = None
 
     def run(self):
         faulthandler.enable()
@@ -163,6 +202,9 @@ class _Worker:
                 return
             self._start_peer_receiver()
             self._start_background()
+            # Initialization can take longer than the stall limit on a cold start.
+            # Start watchdog timing only once the worker is ready to process requests.
+            self.last_progress = time.monotonic()
             threading.Thread(
                 target=self._watch_stall, name=f"{self.role}-stall", daemon=True
             ).start()
@@ -175,25 +217,217 @@ class _Worker:
             self._recv_stop.close()
 
     def _start_background(self):
-        """Start whatever this worker runs beside its event loop."""
+        """Start the asynchronous GPU decode and disk write worker threads."""
+        self.decode_stream = torch.cuda.Stream(device=self.device, priority=0)
+        self.decode_thread = threading.Thread(
+            target=self._decode_loop, name=f"{self.role}-decode", daemon=True
+        )
+        self.write_thread = threading.Thread(
+            target=self._write_loop, name=f"{self.role}-write", daemon=True
+        )
+        self.decode_thread.start()
+        self.write_thread.start()
 
     def _stop_background(self):
-        """Stop it before the device is torn down."""
+        """Drain background decode and write threads before tearing down the device."""
+        with self._decode_cond:
+            self._decode_stopping = True
+            self._decode_cond.notify_all()
+        self.decode_queue.put(None)
+        if self.decode_thread is not None:
+            self.decode_thread.join(timeout=self.config.engine_config.decode_shutdown_seconds)
+        if self.write_thread is not None:
+            self.write_thread.join(timeout=self.config.engine_config.decode_shutdown_seconds)
+        self._pinned_pool.clear()
 
     def _drain_background(self):
         """Relay any completions from worker background threads onto the engine pipe."""
-        return False
+        drained = False
+        while True:
+            try:
+                event = self.completed_jobs.get_nowait()
+            except queue.Empty:
+                return drained
+            self._inflight_decodes -= 1
+            self._send(event)
+            drained = True
+
+    def _transfer_stats(self):
+        return {
+            "protocol_version": VERSION,
+            "pack_align_bytes": PACK_ALIGN_BYTES,
+            "send_stream_enabled": self.send_stream is not None,
+            "recv_stream_enabled": self.recv_stream is not None,
+            "packed_messages_sent": self._packed_messages_sent,
+            "logical_tensors_sent": self._logical_tensors_sent,
+            "nccl_ops_sent": self._nccl_ops_sent,
+            "packed_bytes_sent": self._packed_bytes_sent,
+            "packed_messages_received": self._packed_messages_received,
+            "logical_tensors_received": self._logical_tensors_received,
+            "nccl_ops_received": self._nccl_ops_received,
+            "packed_bytes_received": self._packed_bytes_received,
+            "send_pool": self.send_pool.stats(),
+            "recv_pool": self.recv_pool.stats(),
+        }
 
     def _has_background_work(self):
         """Whether work continues on background threads while all denoising lanes are idle."""
+        return self._inflight_decodes > 0
+
+    def _has_fast_combine(self):
         return False
 
+    def _staged_peak_bytes(self):
+        return 0
+
+    def _decode_loop(self):
+        torch.cuda.set_device(self.device)
+        try:
+            while True:
+                job = self.decode_queue.get()
+                if job is None:
+                    return
+                with self._decode_cond:
+                    while (
+                        not self._decode_stopping
+                        and self._active_denoise_lanes > 0
+                        and not self._decode_yield_requested
+                    ):
+                        self._decode_cond.wait()
+                    if self._decode_stopping:
+                        return
+                    self._decode_active = True
+                    yield_event = self._main_gpu_idle_event
+                    self._main_gpu_idle_event = None
+                stream = self.decode_stream
+                video_buf = None
+                try:
+                    with torch.cuda.stream(stream):
+                        # Both waits belong to the decode stream: the denoise stream produced the
+                        # latents this job decodes, and the main stream may still be busy with the
+                        # next request when the yield event was recorded.
+                        if job.ready_event is not None:
+                            stream.wait_event(job.ready_event)
+                        if yield_event is not None:
+                            stream.wait_event(yield_event)
+                        with span("decode video"):
+                            video = self.runtime.decode_video(job.payload)
+                        video_frames, video_buf = copy_video_to_host(
+                            video,
+                            stream,
+                            self._pinned_pool,
+                        )
+                        del video
+                        with span("decode audio"):
+                            audio = self.runtime.decode_audio(job.payload)
+                        job.payload = None
+                        audio_samples, audio_buf = copy_audio_to_host(
+                            audio,
+                            stream,
+                            self._pinned_pool,
+                        )
+                        del audio
+                except BaseException as error:
+                    self._pinned_pool.release_video(video_buf)
+                    job.payload = None
+                    logger.exception(f"Request {job.request_id} failed while decoding on {self.role}")
+                    self.completed_jobs.put({
+                        "kind": "decode_failed",
+                        "role": self.role,
+                        "request_id": job.request_id,
+                        "error": f"{type(error).__name__}: {error}",
+                    })
+                    self._main_wake.set()
+                else:
+                    self.write_queue.put(WriteJob(
+                        request_id=job.request_id,
+                        output_name=job.output_name,
+                        video_frames=video_frames,
+                        audio_samples=audio_samples,
+                        started=job.started,
+                        video_buffer=video_buf,
+                        audio_buffer=audio_buf,
+                    ))
+                finally:
+                    with self._decode_cond:
+                        self._pending_decodes -= 1
+                        if self._decode_queued_times:
+                            self._decode_queued_times.popleft()
+                        self._decode_active = False
+                        self._decode_yield_requested = False
+                        self._decode_cond.notify_all()
+                    self._main_wake.set()
+        finally:
+            self.write_queue.put(None)
+
+    def _write_loop(self):
+        while True:
+            job = self.write_queue.get()
+            if job is None:
+                return
+            try:
+                with span("write"):
+                    files = write_media_files(
+                        self.config.results_dir,
+                        job.request_id,
+                        job.output_name,
+                        job.video_frames,
+                        job.audio_samples,
+                        self.config.engine_config.frame_rate,
+                        self.runtime.vocoder.config.output_sampling_rate,
+                    )
+            except BaseException as error:
+                logger.exception(f"Request {job.request_id} failed while writing output files")
+                self.completed_jobs.put({
+                    "kind": "decode_failed",
+                    "role": self.role,
+                    "request_id": job.request_id,
+                    "error": f"{type(error).__name__}: {error}",
+                })
+                self._main_wake.set()
+            else:
+                elapsed = time.monotonic() - job.started
+                logger.debug(f"Request {job.request_id} decoded and wrote in {elapsed:.2f}s on {self.role}")
+                self.completed_jobs.put({
+                    "kind": "completed",
+                    "role": self.role,
+                    "request_id": job.request_id,
+                    **files,
+                })
+                self._main_wake.set()
+            finally:
+                job.video_frames = None
+                job.audio_samples = None
+                self._pinned_pool.release_video(job.video_buffer)
+                self._pinned_pool.release_audio(job.audio_buffer)
+
+    def _start_decode(self, lane, payload):
+        ready_event = torch.cuda.Event()
+        ready_event.record(torch.cuda.current_stream(self.device))
+        payload.latents.record_stream(self.decode_stream)
+        payload.audio_latents.record_stream(self.decode_stream)
+        job = _DecodeJob(
+            request_id=lane.request_id,
+            payload=payload,
+            output_name=lane.settings.output_name,
+            started=time.monotonic(),
+            ready_event=ready_event,
+        )
+        self._inflight_decodes += 1
+        with self._decode_cond:
+            self._pending_decodes += 1
+            self._decode_queued_times.append(time.monotonic())
+            self.decode_queue.put(job)
+            self._decode_cond.notify_all()
+
     def _watch_stall(self):
-        """Fail the process when no lane or message has moved for too long."""
+        """Fail the process when an active lane or message stops moving for too long."""
         while self.running:
             time.sleep(STALL_CHECK_SECONDS)
             if not self.running:
                 return
+            if all(lane.state == "idle" for lane in self.lanes.values()) and not self._has_background_work():
+                continue
             stalled = time.monotonic() - self.last_progress
             stall_timeout = max(
                 self.config.engine_config.stall_timeout_seconds,
@@ -211,12 +445,15 @@ class _Worker:
             os._exit(STALL_EXIT_CODE)
 
     def _start_group(self):
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
-            self.recv_stream = torch.cuda.Stream(device=self.device)
+        torch.cuda.set_device(self.device)
+        # runtime.py locks cudnn.deterministic=True / benchmark=False around variable-length
+        # conv/vocoder calls, so enabling benchmark globally speeds fixed-shape VAE decoding.
+        torch.backends.cudnn.benchmark = True
+        self.send_stream = torch.cuda.Stream(device=self.device)
+        self.recv_stream = torch.cuda.Stream(device=self.device)
         timeout = timedelta(seconds=self.config.engine_config.startup_timeout_seconds)
         dist.init_process_group(
-            backend="nccl" if self.device.type == "cuda" else "gloo",
+            backend="nccl",
             init_method=self.config.rendezvous,
             rank=self.config.rank,
             world_size=2,
@@ -231,10 +468,10 @@ class _Worker:
         logger.debug(f"The {self.role} half joined the data channel as rank {self.config.rank} on {self.device}")
 
     def _warm_up_channels(self):
-        """Exchange one tensor each way so both communicators exist before the first request."""
+        """Exchange one packed byte tensor each way so both communicators exist before the first request."""
         for group in (self.downstream, self.upstream):
-            outgoing = torch.zeros(1, device=self.device)
-            incoming = torch.empty(1, device=self.device)
+            outgoing = torch.zeros(PACK_ALIGN_BYTES, dtype=torch.uint8, device=self.device)
+            incoming = torch.empty(PACK_ALIGN_BYTES, dtype=torch.uint8, device=self.device)
             works = dist.batch_isend_irecv([
                 dist.P2POp(op=dist.isend, tensor=outgoing, peer=self.peer, group=group),
                 dist.P2POp(op=dist.irecv, tensor=incoming, peer=self.peer, group=group),
@@ -243,35 +480,48 @@ class _Worker:
                 work.wait()
 
     def _stop_group(self):
-        if not dist.is_initialized():
-            return
-        groups = [
-            group
-            for group in (getattr(self, "downstream", None), getattr(self, "upstream", None))
-            if group is not None
-        ]
-        if self._clean_shutdown:
-            deadline = time.monotonic() + CLEAN_SHUTDOWN_DRAIN_SECONDS
-            while any(lane.sends for lane in self.lanes.values()):
-                for lane in self.lanes.values():
-                    self._reap(lane)
-                if not any(lane.sends for lane in self.lanes.values()) or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.005)
-            remaining_sends = sum(len(lane.sends) for lane in self.lanes.values())
-            if remaining_sends == 0:
-                for group in groups:
-                    dist.destroy_process_group(group)
-                dist.destroy_process_group()
+        try:
+            if not dist.is_initialized():
                 return
-            logger.warning(
-                f"The {self.role} half still had {remaining_sends} pending send(s) at shutdown; aborting communicators"
-            )
-        for group in groups:
-            abort = getattr(group, "abort", None)
-            if abort is not None:
-                abort()
-        dist.destroy_process_group()
+            groups = [
+                group
+                for group in (getattr(self, "downstream", None), getattr(self, "upstream", None))
+                if group is not None
+            ]
+            if self._clean_shutdown:
+                deadline = time.monotonic() + CLEAN_SHUTDOWN_DRAIN_SECONDS
+                while any(lane.sends for lane in self.lanes.values()):
+                    for lane in self.lanes.values():
+                        self._reap(lane)
+                    if not any(lane.sends for lane in self.lanes.values()) or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.005)
+                remaining_sends = sum(len(lane.sends) for lane in self.lanes.values())
+                stats = self._transfer_stats()
+                logger.info(
+                    f"Packed P2P summary on {self.role}: sent {stats['packed_messages_sent']} packed msgs "
+                    f"({stats['logical_tensors_sent']} tensors -> {stats['nccl_ops_sent']} NCCL ops, "
+                    f"send_pool hits={stats['send_pool']['hits']} misses={stats['send_pool']['misses']}), "
+                    f"recv {stats['packed_messages_received']} packed msgs "
+                    f"({stats['logical_tensors_received']} tensors -> {stats['nccl_ops_received']} NCCL ops, "
+                    f"recv_pool hits={stats['recv_pool']['hits']} misses={stats['recv_pool']['misses']})"
+                )
+                if remaining_sends == 0:
+                    for group in groups:
+                        dist.destroy_process_group(group)
+                    dist.destroy_process_group()
+                    return
+                logger.warning(
+                    f"The {self.role} half still had {remaining_sends} pending send(s) at shutdown; aborting communicators"
+                )
+            for group in groups:
+                abort = getattr(group, "abort", None)
+                if abort is not None:
+                    abort()
+            dist.destroy_process_group()
+        finally:
+            self.send_pool.clear()
+            self.recv_pool.clear()
 
     def _start_peer_receiver(self):
         self._peer_recv_thread = threading.Thread(
@@ -288,8 +538,7 @@ class _Worker:
 
     def _peer_recv_loop(self):
         """Read peer metadata and immediately post NCCL irecvs on recv_stream without waiting on compute."""
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
+        torch.cuda.set_device(self.device)
         try:
             while not self._recv_stop_flag.is_set():
                 multiprocessing.connection.wait([self.peer_connection, self._recv_stop.read_fd])
@@ -304,7 +553,12 @@ class _Worker:
                             self._main_wake.set()
                         return
                     transfer = post_recv(
-                        self.recv_group, self.peer, envelope, self.device, recv_stream=self.recv_stream
+                        self.recv_group,
+                        self.peer,
+                        envelope,
+                        self.device,
+                        recv_stream=self.recv_stream,
+                        recv_pool=self.recv_pool,
                     )
                     header = transfer.header
                     if header.seq != self.inbound_seq + 1:
@@ -327,8 +581,11 @@ class _Worker:
             "device": str(self.device),
             "split": dataclasses.asdict(self.config.split),
             "memory": device_memory(self.device),
+            "staged_peak_bytes": self._staged_peak_bytes(),
         })
-        message = self._receive_control(self.config.engine_config.startup_timeout_seconds)
+        message = receive_control(
+            self.connection, self.role, self.config.engine_config.startup_timeout_seconds
+        )
         kind = message.get("kind")
         if kind == "shutdown":
             logger.info(f"The engine stopped the {self.role} half before it was started")
@@ -342,21 +599,14 @@ class _Worker:
                 "The two halves were told different splits; the engine and the workers disagree "
                 "about the block partition."
             )
-        logger.info(f"The {self.role} half is ready on {self.device}.")
+        logger.debug(f"The {self.role} half is ready on {self.device}.")
 
     def _load(self):
         raise NotImplementedError
 
     def _load_half(self, loader):
         """Verify the attention kernels, read the model configs, and load this GPU's share."""
-        verification = verify_attention_backends(self.device)
-        if verification["verified"]:
-            logger.info(
-                f"Attention: {verification['kernel']} {verification['version']} for video "
-                f"self-attention on {verification['device']}, SDPA on every other path"
-            )
-        else:
-            logger.info(f"Attention: {verification['reason']}, SDPA on every path")
+        verify_and_log_attention(self.device)
         model_config, _ = load_model_configs(self.config.engine_config, self.config.checkpoint_dir)
         with default_float_dtype(self.dtype):
             half = loader(
@@ -377,7 +627,37 @@ class _Worker:
         return half
 
     def _before_lanes(self):
-        """Hook called before scanning lanes so a worker can coordinate background work."""
+        """Monitor active lanes and wake background decode when idle or bounded wait elapses."""
+        active = sum(1 for lane in self.lanes.values() if lane.state != "idle")
+        with self._decode_cond:
+            self._active_denoise_lanes = active
+            oldest_wait = (
+                time.monotonic() - self._decode_queued_times[0]
+                if self._decode_queued_times
+                else 0.0
+            )
+            should_wake = (
+                self._pending_decodes > 0
+                and not self._decode_active
+                and (
+                    active == 0
+                    or (
+                        not self._decode_yield_requested
+                        and not self._has_fast_combine()
+                        and (
+                            self._pending_decodes >= self.config.engine_config.lane_count
+                            or oldest_wait >= DECODE_MAX_WAIT_SECONDS
+                        )
+                    )
+                )
+            )
+            if should_wake:
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(self.device))
+                self._main_gpu_idle_event = event
+                if active > 0:
+                    self._decode_yield_requested = True
+                self._decode_cond.notify_all()
 
     def _ordered_lanes(self):
         return self.lanes.values()
@@ -447,6 +727,7 @@ class _Worker:
         """Wait briefly for the other worker's abort so both streams stay paired."""
         if time.monotonic() >= lane.abort_deadline:
             self._release(lane)
+            release_device_memory(self.device)
             return True
         return False
 
@@ -454,8 +735,12 @@ class _Worker:
         """Deliver the lane's next buffered peer transfer via GPU stream sync, or mark wait start."""
         if lane.inbox:
             lane.wait_since = 0.0
-            header, tensors = lane.inbox.popleft().finish()
-            self._accept(lane, header, tensors)
+            transfer = lane.inbox.popleft()
+            try:
+                header, tensors = transfer.finish()
+                self._accept(lane, header, tensors)
+            finally:
+                transfer.release()
             return True
         if not lane.wait_since:
             lane.wait_since = time.monotonic()
@@ -479,6 +764,11 @@ class _Worker:
                     f"The {self.role} half lost its peer channel while the worker was still running."
                 ) from payload
             self.last_progress = time.monotonic()
+            if payload.nccl_ops > 0:
+                self._packed_messages_received += 1
+                self._logical_tensors_received += payload.logical_tensors
+                self._nccl_ops_received += payload.nccl_ops
+                self._packed_bytes_received += payload.packed_bytes
             self._route_message(payload)
             progressed = True
 
@@ -486,10 +776,12 @@ class _Worker:
         header = transfer.header
         lane = self.lanes.get(header.lane)
         if lane is None:
+            transfer.release()
             raise RuntimeError(
                 f"The {self.role} half received {header.describe()} for a lane it does not have."
             )
         if lane.state == "idle" or lane.request_id != header.request_id:
+            transfer.release()
             if header.request_id not in self.retired:
                 raise RuntimeError(
                     f"The {self.role} half dropped {header.describe()} while lane {header.lane} held "
@@ -498,25 +790,26 @@ class _Worker:
                 )
             logger.debug(f"The {self.role} half dropped a stale {header.describe()} from a retired request.")
             return
-        if lane.state == "aborting":
-            if header.kind == KIND_ABORT:
-                lane.wait_since = 0.0
-                resolved_header, tensors = transfer.finish()
-                self._accept(lane, resolved_header, tensors)
-            else:
-                logger.debug(
-                    f"The {self.role} half drained a stale {header.describe()} while aborting "
-                    f"request {header.request_id}."
-                )
-            return
         if header.kind == KIND_ABORT:
             lane.wait_since = 0.0
-            resolved_header, tensors = transfer.finish()
-            self._accept(lane, resolved_header, tensors)
+            try:
+                resolved_header, tensors = transfer.finish()
+                self._accept(lane, resolved_header, tensors)
+            finally:
+                transfer.release()
+            return
+        if lane.state == "aborting":
+            transfer.release()
+            logger.debug(
+                f"The {self.role} half drained a stale {header.describe()} while aborting "
+                f"request {header.request_id}."
+            )
             return
         lane.inbox.append(transfer)
 
     def _check_wait_timeout(self):
+        if self._decode_active or self._decode_yield_requested:
+            return
         waiting = [lane for lane in self.lanes.values() if lane.wait_since]
         if not waiting:
             return
@@ -542,25 +835,30 @@ class _Worker:
             seq=seq,
             **fields,
         )
-        send = post_send(self.send_group, self.peer, self.peer_connection, header, list(tensors))
+        send = post_send(
+            self.send_group,
+            self.peer,
+            self.peer_connection,
+            header,
+            list(tensors),
+            send_stream=self.send_stream,
+            send_pool=self.send_pool,
+        )
+        if send.nccl_ops > 0:
+            self._packed_messages_sent += 1
+            self._logical_tensors_sent += send.logical_tensors
+            self._nccl_ops_sent += send.nccl_ops
+            self._packed_bytes_sent += send.packed_bytes
         lane.sends.append(send)
         return header
 
     def _reap(self, lane):
-        """Drop the sends the other worker has taken delivery of, releasing their buffers."""
+        """Return finished send buffers to the pool once the peer has taken delivery."""
         while lane.sends and lane.sends[0].complete():
-            lane.sends.popleft()
+            lane.sends.popleft().release()
 
     def _send(self, message):
         self.connection.send(message)
-
-    def _receive_control(self, timeout):
-        deadline = time.monotonic() + timeout
-        while True:
-            if self.connection.poll(0.05):
-                return self.connection.recv()
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"The engine did not answer the {self.role} half within {timeout:.0f}s.")
 
     def _release(self, lane, *, notify=True, close_capture=True):
         if lane.request_id:
@@ -572,7 +870,7 @@ class _Worker:
                     "request_id": lane.request_id,
                     "lane": lane.index,
                 })
-            self.retired = (self.retired + [lane.request_id])[-RETIRED_REQUESTS:]
+            self.retired = (self.retired + [lane.request_id])[-self._max_retired :]
             logger.debug(f"Request {lane.request_id} released the {self.role} lane {lane.index}")
             release_lane(lane.index, lane.request_id, close_capture=close_capture)
         lane.reset()
@@ -590,6 +888,7 @@ class _Worker:
             "error": f"{type(error).__name__}: {error}",
         })
         self._release(lane)
+        release_device_memory(self.device)
 
     def _advance(self, lane):
         raise NotImplementedError
@@ -610,7 +909,7 @@ class _Worker:
 
 
 class FrontWorker(_Worker):
-    """Runs the first GPU's work: text encoding, the input projection, and the leading blocks."""
+    """Runs the first GPU's work: text encoding, input projection, leading blocks, and off-lane decode/write."""
     role = "front"
 
     def __init__(self, connection, peer_connection, config):
@@ -618,7 +917,17 @@ class FrontWorker(_Worker):
         self.front = None
 
     def _load(self):
-        self.front = self._load_half(load_front_half)
+        self.front = self.runtime = self._load_half(load_front_half)
+
+    def _staged_peak_bytes(self):
+        if self.front is not None and self.front.text_encoder_stager is not None:
+            return self.front.text_encoder_stager.total_bytes
+        return 0
+
+    def _stop_background(self):
+        super()._stop_background()
+        if self.front is not None and self.front.text_encoder_stager is not None:
+            self.front.text_encoder_stager.close()
 
     def _on_lane_control(self, message):
         kind = message.get("kind")
@@ -636,12 +945,16 @@ class FrontWorker(_Worker):
         elif kind == "finish":
             if lane.request_id == message["request_id"] and lane.state != "idle":
                 self._release(lane, close_capture=not message.get("decoding", False))
+        else:
+            raise RuntimeError(f"The front worker received an unknown lane control message {kind!r}.")
 
     def _advance(self, lane):
         if lane.state in ("idle", "waiting_start"):
             return False
         if lane.state == "aborting":
             return self._advance_abort(lane)
+        if self._decode_active or self._decode_yield_requested:
+            return False
         try:
             if lane.state == "preparing":
                 return self._prepare(lane)
@@ -666,6 +979,7 @@ class FrontWorker(_Worker):
             "request_id": lane.request_id,
             "lane": lane.index,
             "num_frames": lane.half.video_grid.num_frames,
+            "duration_seconds": lane.half.settings.duration_seconds,
         })
         logger.debug(
             f"Request {lane.request_id}: {lane.half.video_grid.num_frames} frames, "
@@ -695,7 +1009,6 @@ class FrontWorker(_Worker):
         if plan is None:
             if (
                 lane.half.stage == 0
-                and lane.half.settings.higher_resolution
                 and lane.half.step_index == len(lane.half.timesteps) - 1
             ):
                 lane.state = "transitioning"
@@ -720,7 +1033,6 @@ class FrontWorker(_Worker):
             reuse=reuse,
             cache_epoch=epoch,
             carries_conditioning=carried,
-            start_block=0,
             video_tokens=payload[0].shape[1],
             video_width=payload[0].shape[2],
             audio_tokens=payload[1].shape[1],
@@ -745,6 +1057,7 @@ class FrontWorker(_Worker):
             if header.kind == KIND_ABORT:
                 logger.debug(f"Request {lane.request_id} on the front half aborted by the other half")
                 self._release(lane)
+                release_device_memory(self.device)
                 return
             if lane.state == "waiting_ref" and header.kind == KIND_REF_TOKENS:
                 self.front.adopt_reference_tokens(lane.half, tensors[0])
@@ -758,13 +1071,25 @@ class FrontWorker(_Worker):
                         f"Request {lane.request_id} expected the latents of stage {lane.half.stage + 1} step "
                         f"{lane.half.step_index}, received stage {header.stage + 1} step {header.step}."
                     )
-                finished = self.front.adopt_step_latents(lane.half, tensors[0], tensors[1])
-                if finished:
-                    raise RuntimeError(
-                        f"Request {lane.request_id} received unexpected terminal latents for stage "
-                        f"{header.stage + 1} step {header.step}."
-                    )
+                self.front.adopt_step_latents(lane.half, tensors[0], tensors[1])
                 lane.state = "running"
+                return
+            if lane.state == "waiting_latents" and header.kind == KIND_DECODE:
+                if header.stage != lane.half.stage or header.step != lane.half.step_index:
+                    raise RuntimeError(
+                        f"Request {lane.request_id} expected decode latents of stage {lane.half.stage + 1} "
+                        f"step {lane.half.step_index}, received stage {header.stage + 1} step {header.step}."
+                    )
+                payload = DecodePayload(
+                    latents=tensors[0],
+                    audio_latents=tensors[1],
+                    video_grid=lane.half.video_grid,
+                    audio_grid=lane.half.audio_grid,
+                    seed=lane.settings.seed,
+                )
+                self._start_decode(lane, payload)
+                logger.debug(f"Request {lane.request_id} queued for decode on front half")
+                self._release(lane, notify=True, close_capture=False)
                 return
             if lane.state == "waiting_state" and header.kind == KIND_STATE:
                 if header.stage != 1:
@@ -784,179 +1109,16 @@ class FrontWorker(_Worker):
 
 
 class BackWorker(_Worker):
-    """Runs the second GPU's work: the trailing blocks, the samplers, the decoders, and the files."""
+    """Runs the second GPU's work: trailing blocks, samplers, stage-2 upsampling, and off-lane decode/write."""
     role = "back"
 
     def __init__(self, connection, peer_connection, config):
         super().__init__(connection, peer_connection, config)
         self.back = None
-        self.decode_stream = None
-        self.decode_queue = queue.SimpleQueue()
-        self.write_queue = queue.SimpleQueue()
-        self.completed_jobs = queue.SimpleQueue()
-        self._decode_cond = threading.Condition()
-        self._pending_decodes = 0
-        self._decode_active = False
-        self._decode_yield_requested = False
-        self._decode_stopping = False
-        self._active_denoise_lanes = 0
-        self._main_gpu_idle_event = None
-        self._inflight_decodes = 0
-        self._pinned_pool = PinnedOutputPool()
-        self.decode_thread = None
-        self.write_thread = None
+        self._next_decode_target = "front"
 
     def _load(self):
-        self.back = self._load_half(load_back_half)
-
-    def _start_background(self):
-        if self.device.type == "cuda":
-            self.decode_stream = torch.cuda.Stream(device=self.device, priority=0)
-        self.decode_thread = threading.Thread(
-            target=self._decode_loop, name=f"{self.role}-decode", daemon=True
-        )
-        self.write_thread = threading.Thread(
-            target=self._write_loop, name=f"{self.role}-write", daemon=True
-        )
-        self.decode_thread.start()
-        self.write_thread.start()
-
-    def _stop_background(self):
-        with self._decode_cond:
-            self._decode_stopping = True
-            self._decode_cond.notify_all()
-        self.decode_queue.put(None)
-        if self.decode_thread is not None:
-            self.decode_thread.join(timeout=self.config.engine_config.decode_shutdown_seconds)
-        if self.write_thread is not None:
-            self.write_thread.join(timeout=self.config.engine_config.decode_shutdown_seconds)
-        self._pinned_pool.clear()
-
-    def _has_background_work(self):
-        return self._inflight_decodes > 0
-
-    def _drain_background(self):
-        drained = False
-        while True:
-            try:
-                event = self.completed_jobs.get_nowait()
-            except queue.Empty:
-                return drained
-            self._inflight_decodes -= 1
-            self._send(event)
-            drained = True
-
-    def _decode_loop(self):
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
-        try:
-            while True:
-                job = self.decode_queue.get()
-                if job is None:
-                    return
-                with self._decode_cond:
-                    while (
-                        not self._decode_stopping
-                        and self._active_denoise_lanes > 0
-                        and not self._decode_yield_requested
-                    ):
-                        self._decode_cond.wait()
-                    if self._decode_stopping:
-                        return
-                    self._decode_active = True
-                    yield_event = self._main_gpu_idle_event
-                    self._main_gpu_idle_event = None
-                stream = self.decode_stream
-                scope = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
-                try:
-                    with scope:
-                        # Both waits belong to the decode stream: the denoise stream produced the
-                        # latents this job decodes, and the main stream may still be busy with the
-                        # next request when the yield event was recorded.
-                        if stream is not None:
-                            if job.ready_event is not None:
-                                stream.wait_event(job.ready_event)
-                            if yield_event is not None:
-                                stream.wait_event(yield_event)
-                        with span("decode"):
-                            video, audio = self.back.decode(job.payload)
-                        job.payload = None
-                        video_frames, audio_samples, video_buf, audio_buf = copy_decoded_to_host(
-                            video,
-                            audio,
-                            stream,
-                            self._pinned_pool,
-                        )
-                        del video, audio
-                except BaseException as error:
-                    logger.exception(f"Request {job.request} failed while decoding")
-                    self.completed_jobs.put({
-                        "kind": "decode_failed",
-                        "role": self.role,
-                        "request_id": job.request,
-                        "error": f"{type(error).__name__}: {error}",
-                    })
-                    self._main_wake.set()
-                else:
-                    self.write_queue.put(WriteJob(
-                        request=job.request,
-                        output_name=job.output_name,
-                        video_frames=video_frames,
-                        audio_samples=audio_samples,
-                        started=job.started,
-                        video_buffer=video_buf,
-                        audio_buffer=audio_buf,
-                    ))
-                finally:
-                    with self._decode_cond:
-                        self._pending_decodes -= 1
-                        self._decode_active = False
-                        self._decode_yield_requested = False
-                        self._decode_cond.notify_all()
-                    self._main_wake.set()
-        finally:
-            self.write_queue.put(None)
-
-    def _write_loop(self):
-        while True:
-            job = self.write_queue.get()
-            if job is None:
-                return
-            try:
-                with span("write"):
-                    files = write_media_files(
-                        self.config.results_dir,
-                        job.request,
-                        job.output_name,
-                        job.video_frames,
-                        job.audio_samples,
-                        self.config.engine_config.frame_rate,
-                        self.back.vocoder.config.output_sampling_rate,
-                    )
-            except BaseException as error:
-                logger.exception(f"Request {job.request} failed while writing output files")
-                self.completed_jobs.put({
-                    "kind": "decode_failed",
-                    "role": self.role,
-                    "request_id": job.request,
-                    "error": f"{type(error).__name__}: {error}",
-                })
-                self._main_wake.set()
-            else:
-                elapsed = time.monotonic() - job.started
-                logger.debug(f"Request {job.request} decoded and wrote in {elapsed:.2f}s")
-                self.completed_jobs.put({
-                    "kind": "completed",
-                    "role": self.role,
-                    "request_id": job.request,
-                    **files,
-                })
-                self._main_wake.set()
-            finally:
-                job.video_frames = None
-                job.audio_samples = None
-                self._pinned_pool.release_video(job.video_buffer)
-                self._pinned_pool.release_audio(job.audio_buffer)
+        self.back = self.runtime = self._load_half(load_back_half)
 
     def _on_lane_control(self, message):
         kind = message.get("kind")
@@ -968,13 +1130,14 @@ class BackWorker(_Worker):
                 return
             lane.num_frames = message["num_frames"]
             lane.state = "preparing"
+        else:
+            raise RuntimeError(f"The back worker received an unknown lane control message {kind!r}.")
 
     def _is_stage_transition_pending(self, lane):
         return (
             lane.state == "running"
             and self.back.next_plan(lane.half) is None
             and lane.half.stage == 0
-            and lane.settings.higher_resolution
             and lane.half.step_index + 1 >= len(lane.half.timesteps)
         )
 
@@ -1001,33 +1164,6 @@ class BackWorker(_Worker):
 
     def _ordered_lanes(self):
         return sorted(self.lanes.values(), key=lambda lane: (self._lane_priority(lane), lane.index))
-
-    def _before_lanes(self):
-        active = sum(1 for lane in self.lanes.values() if lane.state != "idle")
-        with self._decode_cond:
-            self._active_denoise_lanes = active
-            should_wake = (
-                (active == 0 and self._pending_decodes > 0 and not self._decode_active)
-                or (
-                    self._pending_decodes >= self.config.engine_config.lane_count
-                    and not self._decode_active
-                    and not self._decode_yield_requested
-                    and not self._has_fast_combine()
-                )
-            )
-            if should_wake:
-                if self.device.type == "cuda":
-                    event = torch.cuda.Event()
-                    event.record(torch.cuda.current_stream(self.device))
-                    self._main_gpu_idle_event = event
-                if active > 0:
-                    self._decode_yield_requested = True
-                self._decode_cond.notify_all()
-
-    def _check_wait_timeout(self):
-        if self._decode_active or self._decode_yield_requested:
-            return
-        super()._check_wait_timeout()
 
     def _advance(self, lane):
         if lane.state in ("idle", "waiting_frames"):
@@ -1101,7 +1237,7 @@ class BackWorker(_Worker):
             )
             self.back.begin_step(lane.half)
             return True
-        if lane.half.stage == 0 and lane.settings.higher_resolution:
+        if lane.half.stage == 0:
             with span("refine/upsample"):
                 video, audio = self.back.begin_refinement(lane.half)
             self._send_message(
@@ -1112,43 +1248,43 @@ class BackWorker(_Worker):
                 step=0,
             )
             return True
-        self._start_decode(lane)
+        payload = self.back.decode_payload(lane.half)
+        decoder = self._choose_decoder()
+        if decoder == "front":
+            self._send_message(
+                lane,
+                KIND_DECODE,
+                [payload.latents, payload.audio_latents],
+                stage=lane.half.stage,
+                step=finished_step,
+            )
+        else:
+            self._start_decode(lane, payload)
         self._send({
             "kind": "denoised",
             "role": self.role,
             "request_id": lane.request_id,
             "lane": lane.index,
+            "decoder": decoder,
         })
         self._release(lane, notify=False, close_capture=False)
         return True
 
-    def _start_decode(self, lane):
-        ready_event = None
-        payload = self.back.decode_payload(lane.half)
-        if self.device.type == "cuda":
-            ready_event = torch.cuda.Event()
-            ready_event.record(torch.cuda.current_stream(self.device))
-            if self.decode_stream is not None:
-                payload.latents.record_stream(self.decode_stream)
-                payload.audio_latents.record_stream(self.decode_stream)
-        job = _DecodeJob(
-            request=lane.request_id,
-            payload=payload,
-            output_name=lane.settings.output_name,
-            started=time.monotonic(),
-            ready_event=ready_event,
-        )
-        self._inflight_decodes += 1
+    def _choose_decoder(self):
         with self._decode_cond:
-            self._pending_decodes += 1
-            self.decode_queue.put(job)
-            self._decode_cond.notify_all()
+            back_busy = self._pending_decodes > 0 or self._decode_active
+        if back_busy:
+            return "front"
+        target = self._next_decode_target
+        self._next_decode_target = "back" if target == "front" else "front"
+        return target
 
     def _accept(self, lane, header, tensors):
         try:
             if header.kind == KIND_ABORT:
                 logger.debug(f"Request {lane.request_id} on the back half aborted by the other half")
                 self._release(lane)
+                release_device_memory(self.device)
                 return
             if lane.state == "starting" and header.kind == KIND_STATE:
                 self.back.adopt_state(lane.half, tensors[0], tensors[1])

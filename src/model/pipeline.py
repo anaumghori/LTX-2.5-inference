@@ -11,12 +11,7 @@ from src.model.scheduler import FlowMatchEulerScheduler, calculate_shift, rescal
 
 
 def pack_video_latents(latents, patch_size=1, patch_size_t=1):
-    """Packs spatiotemporal patches of video latents into transformer tokens.
-    Args:
-        latents: Video latents with shape [batch, channels, frames, height, width].
-        patch_size: Spatial patch size along the height and width dimensions.
-        patch_size_t: Number of frames grouped into each temporal patch.
-    """
+    """Pack spatiotemporal video latents into transformer tokens."""
     batch_size, num_channels, num_frames, height, width = latents.shape
     post_patch_num_frames = num_frames // patch_size_t
     post_patch_height = height // patch_size
@@ -97,7 +92,7 @@ class AudioGrid:
 
 @dataclasses.dataclass(frozen=True)
 class LatentGeometry:
-    """The dimensions both GPU sides need to size a request, without loading the other's weights."""
+    """Request sizing metadata derived from model and engine configs without loading weights."""
     vae_spatial_compression: int
     vae_temporal_compression: int
     latent_channels: int
@@ -125,8 +120,8 @@ class LatentGeometry:
             audio_hop_length=model_config.audio_vae.mel_hop_length,
             audio_temporal_compression=model_config.audio_vae.temporal_compression_ratio,
             audio_mel_compression=model_config.audio_vae.mel_compression_ratio,
-            audio_mel_bins=model_config.audio_vae.mel_bins or 64,
-            audio_latent_channels=model_config.audio_vae.latent_channels or 8,
+            audio_mel_bins=model_config.audio_vae.mel_bins,
+            audio_latent_channels=model_config.audio_vae.latent_channels,
             frame_rate=engine_config.frame_rate,
             min_seconds=engine_config.min_seconds,
             max_seconds=engine_config.max_seconds,
@@ -212,18 +207,17 @@ def stage_one_schedulers(scheduler_config, settings, device):
     video = FlowMatchEulerScheduler(scheduler_config)
     audio = FlowMatchEulerScheduler(scheduler_config)
     retrieve_timesteps(audio, num_inference_steps, device, sigmas=sigmas, mu=mu)
-    timesteps, _ = retrieve_timesteps(video, num_inference_steps, device, sigmas=sigmas, mu=mu)
+    timesteps = retrieve_timesteps(video, num_inference_steps, device, sigmas=sigmas, mu=mu)
     video.set_begin_index(0)
     audio.set_begin_index(0)
     return video, audio, timesteps
 
 
 def stage_one_timesteps(scheduler_config, settings, device):
-    """The coarse stage's timesteps, for the first GPU, which builds the model input."""
+    """Build the coarse stage's timesteps for the front pipeline half."""
     num_inference_steps, sigmas, mu = _stage_one_sigmas(scheduler_config, settings)
     scheduler = FlowMatchEulerScheduler(scheduler_config)
-    timesteps, _ = retrieve_timesteps(scheduler, num_inference_steps, device, sigmas=sigmas, mu=mu)
-    return timesteps
+    return retrieve_timesteps(scheduler, num_inference_steps, device, sigmas=sigmas, mu=mu)
 
 
 def _stage_two_config(scheduler_config):
@@ -237,7 +231,7 @@ def stage_two_schedule(scheduler_config, sigmas, device):
     """Precompute the refinement stage's config, sigmas, and timesteps once on device."""
     stage2_config = _stage_two_config(scheduler_config)
     scheduler = FlowMatchEulerScheduler(stage2_config)
-    timesteps, _ = retrieve_timesteps(scheduler, len(sigmas), device, sigmas=sigmas)
+    timesteps = retrieve_timesteps(scheduler, len(sigmas), device, sigmas=sigmas)
     return stage2_config, scheduler.sigmas, timesteps
 
 

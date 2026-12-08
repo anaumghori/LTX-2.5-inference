@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
 class AudioCausalConv2d(nn.Module):
     """2D convolution that never looks beyond the current position along one axis.
     Padding is computed by hand so the causal axis only repeats past values,
@@ -70,7 +71,7 @@ class AudioAttnBlock(nn.Module):
         q = q.reshape(batch, channels, height * width).permute(0, 2, 1).contiguous()
         k = k.reshape(batch, channels, height * width).contiguous()
         attn = torch.bmm(q, k) * (int(channels) ** (-0.5))
-        attn = torch.nn.functional.softmax(attn, dim=2)
+        attn = F.softmax(attn, dim=2)
         v = v.reshape(batch, channels, height * width)
         attn = attn.permute(0, 2, 1).contiguous()
         h_ = torch.bmm(v, attn).reshape(batch, channels, height, width)
@@ -79,159 +80,132 @@ class AudioAttnBlock(nn.Module):
 
 
 class AudioResnetBlock(nn.Module):
-    """Refine audio features through two convolutions with a residual link.
-    Group normalization cannot track running stats causally, so configurations
-    pairing a causal axis with group normalization are rejected up front.
-    """
+    """Refine audio features through two causal convolutions with a residual link."""
+
     def __init__(
-        self, in_channels, out_channels=None, conv_shortcut=False, dropout=0.0, temb_channels=512, 
-        norm_type="group", causality_axis="height",
+        self,
+        in_channels,
+        out_channels=None,
+        dropout=0.0,
+        norm_type="group",
+        causality_axis="height",
     ):
         super().__init__()
         self.causality_axis = causality_axis
-        if self.causality_axis is not None and self.causality_axis != "none" and norm_type == "group":
+        if self.causality_axis != "none" and norm_type == "group":
             raise ValueError("Causal ResnetBlock with GroupNorm is not supported.")
         self.in_channels = in_channels
         out_channels = in_channels if out_channels is None else out_channels
         self.out_channels = out_channels
-        self.use_conv_shortcut = conv_shortcut
         if norm_type == "group":
             self.norm1 = nn.GroupNorm(num_groups=32, num_channels=in_channels, eps=1e-6, affine=True)
-        elif norm_type == "pixel":
-            self.norm1 = AudioPixelNorm(dim=1, eps=1e-6)
-        else:
-            raise ValueError(f"Invalid normalization type: {norm_type}")
-        self.non_linearity = nn.SiLU()
-        if causality_axis is not None:
-            self.conv1 = AudioCausalConv2d(
-                in_channels, out_channels, kernel_size=3, stride=1, causality_axis=causality_axis
-            )
-        else:
-            self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=1, padding=1)
-        if temb_channels > 0:
-            self.temb_proj = nn.Linear(temb_channels, out_channels)
-        if norm_type == "group":
             self.norm2 = nn.GroupNorm(num_groups=32, num_channels=out_channels, eps=1e-6, affine=True)
         elif norm_type == "pixel":
+            self.norm1 = AudioPixelNorm(dim=1, eps=1e-6)
             self.norm2 = AudioPixelNorm(dim=1, eps=1e-6)
         else:
             raise ValueError(f"Invalid normalization type: {norm_type}")
+        self.non_linearity = nn.SiLU()
+        self.conv1 = AudioCausalConv2d(
+            in_channels, out_channels, kernel_size=3, stride=1, causality_axis=causality_axis
+        )
         self.dropout = nn.Dropout(dropout)
-        if causality_axis is not None:
-            self.conv2 = AudioCausalConv2d(
-                out_channels, out_channels, kernel_size=3, stride=1, causality_axis=causality_axis
-            )
-        else:
-            self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1)
+        self.conv2 = AudioCausalConv2d(
+            out_channels, out_channels, kernel_size=3, stride=1, causality_axis=causality_axis
+        )
         if self.in_channels != self.out_channels:
-            if self.use_conv_shortcut:
-                if causality_axis is not None:
-                    self.conv_shortcut = AudioCausalConv2d(
-                        in_channels, out_channels, kernel_size=3, stride=1, causality_axis=causality_axis
-                    )
-                else:
-                    self.conv_shortcut = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=1, padding=1)
-            else:
-                if causality_axis is not None:
-                    self.nin_shortcut = AudioCausalConv2d(
-                        in_channels, out_channels, kernel_size=1, stride=1, causality_axis=causality_axis
-                    )
-                else:
-                    self.nin_shortcut = nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=1, padding=0)
+            self.nin_shortcut = AudioCausalConv2d(
+                in_channels, out_channels, kernel_size=1, stride=1, causality_axis=causality_axis
+            )
 
-    def forward(self, x, temb=None):
+    def forward(self, x):
         h = self.norm1(x)
         h = self.non_linearity(h)
         h = self.conv1(h)
-        if temb is not None:
-            h = h + self.temb_proj(self.non_linearity(temb))[:, :, None, None]
         h = self.norm2(h)
         h = self.non_linearity(h)
         h = self.dropout(h)
         h = self.conv2(h)
         if self.in_channels != self.out_channels:
-            x = self.conv_shortcut(x) if self.use_conv_shortcut else self.nin_shortcut(x)
+            x = self.nin_shortcut(x)
         return x + h
 
 
 class AudioUpsample(nn.Module):
-    """Double audio resolution, then trim the extra border row the convolution adds.
-    The trim keeps the output causally aligned instead of leaking one step ahead.
-    """
-    def __init__(self, in_channels, with_conv, causality_axis="height"):
+    """Double audio resolution, then trim the extra border row the causal convolution adds."""
+    
+    def __init__(self, in_channels, causality_axis="height"):
         super().__init__()
-        self.with_conv = with_conv
         self.causality_axis = causality_axis
-        if self.with_conv:
-            if causality_axis is not None:
-                self.conv = AudioCausalConv2d(
-                    in_channels, in_channels, kernel_size=3, stride=1, causality_axis=causality_axis
-                )
-            else:
-                self.conv = nn.Conv2d(in_channels, in_channels, kernel_size=3, stride=1, padding=1)
+        self.conv = AudioCausalConv2d(
+            in_channels, in_channels, kernel_size=3, stride=1, causality_axis=causality_axis
+        )
 
     def forward(self, x):
-        x = torch.nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
-        if not self.with_conv:
-            return x
+        x = F.interpolate(x, scale_factor=2.0, mode="nearest")
         x = self.conv(x)
         if self.causality_axis == "height":
             return x[:, :, 1:, :]
         if self.causality_axis == "width":
             return x[:, :, :, 1:]
-        if self.causality_axis in (None, "none", "width-compatibility"):
+        if self.causality_axis in ("none", "width-compatibility"):
             return x
         raise ValueError(f"Invalid causality_axis: {self.causality_axis}")
 
 
 class AudioDecoder(nn.Module):
-    """Rebuild audio spectrograms from latent features through upsampling.
+    """Rebuild audio spectrograms from latent features through upsampling."""
 
-    The output is cropped or padded to the exact expected time and frequency
-    sizes, since causal convolutions shift the feature length.
-    """
     def __init__(
-        self, base_channels, output_channels, num_res_blocks, attn_resolutions, in_channels,
-        resolution, latent_channels, ch_mult, norm_type, causality_axis,
-        dropout, mid_block_add_attention, sample_rate, mel_hop_length, is_causal,
+        self,
+        base_channels,
+        output_channels,
+        num_res_blocks,
+        attn_resolutions,
+        resolution,
+        latent_channels,
+        ch_mult,
+        norm_type,
+        causality_axis,
+        dropout,
+        mid_block_add_attention,
         mel_bins,
+        temporal_compression_ratio=4,
     ):
         super().__init__()
-        self.sample_rate = sample_rate
-        self.mel_hop_length = mel_hop_length
-        self.is_causal = is_causal
         self.mel_bins = mel_bins
         self.base_channels = base_channels
-        self.temb_ch = 0
         self.num_resolutions = len(ch_mult)
         self.num_res_blocks = num_res_blocks
         self.resolution = resolution
-        self.in_channels = in_channels
         self.out_ch = output_channels
         self.norm_type = norm_type
-        self.latent_channels = latent_channels
         self.channel_multipliers = ch_mult
         self.attn_resolutions = attn_resolutions
         self.causality_axis = causality_axis
+        self.temporal_compression_ratio = temporal_compression_ratio
         base_block_channels = base_channels * self.channel_multipliers[-1]
-        if self.causality_axis is not None:
-            self.conv_in = AudioCausalConv2d(
-                latent_channels, base_block_channels, kernel_size=3, stride=1, causality_axis=self.causality_axis
-            )
-        else:
-            self.conv_in = nn.Conv2d(latent_channels, base_block_channels, kernel_size=3, stride=1, padding=1)
+        self.conv_in = AudioCausalConv2d(
+            latent_channels, base_block_channels, kernel_size=3, stride=1, causality_axis=self.causality_axis
+        )
         self.mid = nn.Module()
         self.mid.block_1 = AudioResnetBlock(
-            in_channels=base_block_channels, out_channels=base_block_channels, temb_channels=self.temb_ch,
-            dropout=dropout, norm_type=self.norm_type, causality_axis=self.causality_axis,
+            in_channels=base_block_channels,
+            out_channels=base_block_channels,
+            dropout=dropout,
+            norm_type=self.norm_type,
+            causality_axis=self.causality_axis,
         )
         if mid_block_add_attention:
             self.mid.attn_1 = AudioAttnBlock(base_block_channels, norm_type=self.norm_type)
         else:
             self.mid.attn_1 = nn.Identity()
         self.mid.block_2 = AudioResnetBlock(
-            in_channels=base_block_channels, out_channels=base_block_channels, temb_channels=self.temb_ch,
-            dropout=dropout, norm_type=self.norm_type, causality_axis=self.causality_axis,
+            in_channels=base_block_channels,
+            out_channels=base_block_channels,
+            dropout=dropout,
+            norm_type=self.norm_type,
+            causality_axis=self.causality_axis,
         )
         self.up = nn.ModuleList()
         block_in = base_block_channels
@@ -244,16 +218,18 @@ class AudioDecoder(nn.Module):
             for _ in range(self.num_res_blocks + 1):
                 stage.block.append(
                     AudioResnetBlock(
-                        in_channels=block_in, out_channels=block_out, temb_channels=self.temb_ch, dropout=dropout,
-                        norm_type=self.norm_type, causality_axis=self.causality_axis,
+                        in_channels=block_in,
+                        out_channels=block_out,
+                        dropout=dropout,
+                        norm_type=self.norm_type,
+                        causality_axis=self.causality_axis,
                     )
                 )
                 block_in = block_out
-                if self.attn_resolutions:
-                    if curr_res in self.attn_resolutions:
-                        stage.attn.append(AudioAttnBlock(block_in, norm_type=self.norm_type))
+                if self.attn_resolutions and curr_res in self.attn_resolutions:
+                    stage.attn.append(AudioAttnBlock(block_in, norm_type=self.norm_type))
             if level != 0:
-                stage.upsample = AudioUpsample(block_in, True, causality_axis=self.causality_axis)
+                stage.upsample = AudioUpsample(block_in, causality_axis=self.causality_axis)
                 curr_res *= 2
             self.up.insert(0, stage)
         final_block_channels = block_in
@@ -264,31 +240,26 @@ class AudioDecoder(nn.Module):
         else:
             raise ValueError(f"Invalid normalization type: {self.norm_type}")
         self.non_linearity = nn.SiLU()
-        if self.causality_axis is not None:
-            self.conv_out = AudioCausalConv2d(
-                final_block_channels, output_channels, kernel_size=3, stride=1, causality_axis=self.causality_axis
-            )
-        else:
-            self.conv_out = nn.Conv2d(final_block_channels, output_channels, kernel_size=3, stride=1, padding=1)
+        self.conv_out = AudioCausalConv2d(
+            final_block_channels, output_channels, kernel_size=3, stride=1, causality_axis=self.causality_axis
+        )
 
     def forward(self, sample):
         _, _, frames, mel_bins = sample.shape
-        target_frames = frames * 4
-        if self.causality_axis is not None:
-            target_frames = max(target_frames - 3, 1)
+        target_frames = max(frames * self.temporal_compression_ratio - (self.temporal_compression_ratio - 1), 1)
         target_channels = self.out_ch
         target_mel_bins = self.mel_bins if self.mel_bins is not None else mel_bins
         decoded = self.conv_in(sample)
-        decoded = self.mid.block_1(decoded, temb=None)
+        decoded = self.mid.block_1(decoded)
         decoded = self.mid.attn_1(decoded)
-        decoded = self.mid.block_2(decoded, temb=None)
+        decoded = self.mid.block_2(decoded)
         for level in reversed(range(self.num_resolutions)):
             stage = self.up[level]
             for block_idx, block in enumerate(stage.block):
-                decoded = block(decoded, temb=None)
+                decoded = block(decoded)
                 if stage.attn:
                     decoded = stage.attn[block_idx](decoded)
-            if level != 0 and hasattr(stage, "upsample"):
+            if level != 0:
                 decoded = stage.upsample(decoded)
         decoded = self.norm_out(decoded)
         decoded = self.non_linearity(decoded)
@@ -306,11 +277,8 @@ class AudioDecoder(nn.Module):
 
 
 class AudioVAE(nn.Module):
-    """Rebuild audio spectrograms from latents.
+    """Rebuild audio spectrograms from latents (decoder-only)."""
 
-    The engine generates audio latents with the transformer, so only the decoder side is
-    built and the encoder's weights are never loaded.
-    """
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -319,7 +287,6 @@ class AudioVAE(nn.Module):
             output_channels=config.output_channels,
             num_res_blocks=config.num_res_blocks,
             attn_resolutions=config.attn_resolutions,
-            in_channels=config.in_channels,
             resolution=config.resolution,
             latent_channels=config.latent_channels,
             ch_mult=config.ch_mult,
@@ -327,19 +294,13 @@ class AudioVAE(nn.Module):
             causality_axis=config.causality_axis,
             dropout=config.dropout,
             mid_block_add_attention=config.mid_block_add_attention,
-            sample_rate=config.sample_rate,
-            mel_hop_length=config.mel_hop_length,
-            is_causal=config.is_causal,
             mel_bins=config.mel_bins,
+            temporal_compression_ratio=config.temporal_compression_ratio,
         )
         latents_std = torch.ones((config.base_channels,))
         latents_mean = torch.zeros((config.base_channels,))
         self.register_buffer("latents_mean", latents_mean, persistent=True)
         self.register_buffer("latents_std", latents_std, persistent=True)
-        self.temporal_compression_ratio = config.temporal_compression_ratio
-        self.mel_compression_ratio = config.mel_compression_ratio
-        self.sample_rate = config.sample_rate
-        self.mel_hop_length = config.mel_hop_length
 
     def decode(self, z):
         return self.decoder(z)

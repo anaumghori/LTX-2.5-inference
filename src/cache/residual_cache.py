@@ -1,8 +1,9 @@
-import logging
-
+from src.logging_utils import get_logger
 from src.profiling import mark
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+CACHE_EXHAUSTED_EPOCH = -2
 
 
 def cache_for_pass(cache, pass_name):
@@ -24,15 +25,11 @@ class _PassState:
 class ResidualCache:
     """Reuses the middle of the transformer block stack across denoising steps.
 
-    The stack is cut in three: blocks before `replay_start` always run, blocks in
-    `[replay_start, replay_end)` are the region this cache owns, and blocks from
-    `replay_end` on always run. When a step is reused, the cache adds the residual the
-    last computed step produced for its own region and jumps to the end of it.
-
-    The region is split between the two GPUs at the pipeline boundary, so each half
-    owns one part of the same residual and replays only that part.
-    One pass per step makes the decision and the other passes follow it, so a step is
-    computed or reused as a whole."""
+    Blocks before `replay_start` always run, blocks in `[replay_start, replay_end)`
+    are skipped on reused steps by forecasting from prior residuals, and blocks from
+    `replay_end` onward always run. In data mode one cache owns the full region; in
+    pipeline mode each half owns its portion across the split boundary, with the front
+    half deciding reuse on the `cfg` pass and the back half replaying that decision."""
 
     def __init__(self, total_blocks, replay_start, replay_end, settings, lane_index, decision_pass=None):
         if not 0 <= replay_start <= replay_end <= total_blocks:
@@ -105,14 +102,12 @@ class ResidualCache:
         return self
 
     def decide(self, pass_name, leading_video=None):
-        """Return whether this half's region can be replayed instead of computed"""
+        """Return whether the cached block region can be replayed instead of computed."""
         self._require_pass(pass_name)
-        if not self.decides:
-            raise RuntimeError("A following cache has no decision logic; it replays what it is told to.")
-        if pass_name != self.decision_pass:
-            reuse = self._step_reuse
-            logger.debug(f"Cache step {self._step_index}: pass {pass_name!r} follows the decision, reuse={reuse}")
-            return reuse
+        if not self.decides or pass_name != self.decision_pass:
+            raise RuntimeError(
+                f"ResidualCache.decide() only runs on decision_pass={self.decision_pass!r}, got {pass_name!r}."
+            )
         state = self._passes.setdefault(pass_name, _PassState())
         difference = 0.0
         if self._exhausted or leading_video is None:
@@ -207,6 +202,16 @@ class ResidualCache:
         if state is None or state.residual_video is None:
             return -1
         return state.residual_step_index
+
+    @property
+    def is_exhausted(self):
+        return self._exhausted
+
+    def mark_exhausted(self):
+        """Drop stored residuals once the deciding half exhausts its drift budget."""
+        self._exhausted = True
+        self._passes.clear()
+        self._step_eligible = False
 
     def reset(self, reason):
         """Drop every cached residual and log what the finished phase did."""

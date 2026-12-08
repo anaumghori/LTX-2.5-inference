@@ -23,22 +23,11 @@ class PerChannelRMSNorm(nn.Module):
 
 
 class VideoCausalConv3d(nn.Module):
-    """3D convolution that never looks at future frames"""
-    def __init__(
-        self,
-        in_channels,
-        out_channels,
-        kernel_size=3,
-        stride=1,
-        dilation=1,
-        groups=1,
-        spatial_padding_mode="zeros",
-    ):
+    """3D convolution that never looks at future frames."""
+
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, spatial_padding_mode="zeros"):
         super().__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
         self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size, kernel_size)
-        dilation = dilation if isinstance(dilation, tuple) else (dilation, 1, 1)
         stride = stride if isinstance(stride, tuple) else (stride, stride, stride)
         height_pad = self.kernel_size[1] // 2
         width_pad = self.kernel_size[2] // 2
@@ -48,8 +37,6 @@ class VideoCausalConv3d(nn.Module):
             out_channels,
             self.kernel_size,
             stride=stride,
-            dilation=dilation,
-            groups=groups,
             padding=padding,
             padding_mode=spatial_padding_mode,
         )
@@ -85,15 +72,12 @@ class VideoCausalConv3d(nn.Module):
 
 
 class VideoResnetBlock3d(nn.Module):
-    """Refine video features through two causal convolutions with a residual link.
-    Optionally adds per-channel noise and timestep modulation and bridges
-    channel-count changes with a shortcut convolution.
-    """
+    """Refine video features through two causal convolutions with a residual link."""
+
     def __init__(
         self,
         in_channels,
         out_channels=None,
-        dropout=0.0,
         eps=1e-6,
         non_linearity="swish",
         inject_noise=False,
@@ -113,7 +97,6 @@ class VideoResnetBlock3d(nn.Module):
             spatial_padding_mode=spatial_padding_mode,
         )
         self.norm2 = PerChannelRMSNorm()
-        self.dropout = nn.Dropout(dropout)
         self.conv2 = VideoCausalConv3d(
             in_channels=out_channels,
             out_channels=out_channels,
@@ -136,6 +119,16 @@ class VideoResnetBlock3d(nn.Module):
         if timestep_conditioning:
             self.scale_shift_table = nn.Parameter(torch.randn(4, in_channels) / in_channels**0.5)
 
+    @staticmethod
+    def _inject_noise(hidden_states, per_channel_scale, generator):
+        spatial_noise = torch.randn(
+            hidden_states.shape[-2:],
+            generator=generator,
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )[None]
+        return hidden_states + (spatial_noise * per_channel_scale)[None, :, None, ...]
+
     def forward(self, inputs, temb=None, generator=None, causal=True):
         hidden_states = inputs
         hidden_states = self.norm1(hidden_states)
@@ -146,23 +139,14 @@ class VideoResnetBlock3d(nn.Module):
         hidden_states = self.nonlinearity(hidden_states)
         hidden_states = self.conv1(hidden_states, causal=causal)
         if self.per_channel_scale1 is not None:
-            spatial_shape = hidden_states.shape[-2:]
-            spatial_noise = torch.randn(
-                spatial_shape, generator=generator, device=hidden_states.device, dtype=hidden_states.dtype
-            )[None]
-            hidden_states = hidden_states + (spatial_noise * self.per_channel_scale1)[None, :, None, ...]
+            hidden_states = self._inject_noise(hidden_states, self.per_channel_scale1, generator)
         hidden_states = self.norm2(hidden_states)
         if self.scale_shift_table is not None:
             hidden_states = hidden_states * (1 + scale_2) + shift_2
         hidden_states = self.nonlinearity(hidden_states)
-        hidden_states = self.dropout(hidden_states)
         hidden_states = self.conv2(hidden_states, causal=causal)
         if self.per_channel_scale2 is not None:
-            spatial_shape = hidden_states.shape[-2:]
-            spatial_noise = torch.randn(
-                spatial_shape, generator=generator, device=hidden_states.device, dtype=hidden_states.dtype
-            )[None]
-            hidden_states = hidden_states + (spatial_noise * self.per_channel_scale2)[None, :, None, ...]
+            hidden_states = self._inject_noise(hidden_states, self.per_channel_scale2, generator)
         if self.norm3 is not None:
             inputs = self.norm3(inputs.movedim(1, -1)).movedim(-1, 1)
         if self.conv_shortcut is not None:
@@ -172,12 +156,14 @@ class VideoResnetBlock3d(nn.Module):
 
 
 class VideoDownsampler3d(nn.Module):
-    """Downsample video features while preserving information through averaging"""
+    """Downsample video features while preserving information through averaging."""
+
     def __init__(self, in_channels, out_channels, stride=1, spatial_padding_mode="zeros"):
         super().__init__()
         self.stride = stride if isinstance(stride, tuple) else (stride, stride, stride)
-        self.group_size = (in_channels * stride[0] * stride[1] * stride[2]) // out_channels
-        out_channels = out_channels // (self.stride[0] * self.stride[1] * self.stride[2])
+        stride_prod = self.stride[0] * self.stride[1] * self.stride[2]
+        self.group_size = (in_channels * stride_prod) // out_channels
+        out_channels = out_channels // stride_prod
         self.conv = VideoCausalConv3d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -221,7 +207,7 @@ class VideoUpsampler3d(nn.Module):
         self.residual = residual
         self.upscale_factor = upscale_factor
         out_channels = out_channels or in_channels
-        out_channels = (out_channels * stride[0] * stride[1] * stride[2]) // upscale_factor
+        out_channels = (out_channels * self.stride[0] * self.stride[1] * self.stride[2]) // upscale_factor
         self.conv = VideoCausalConv3d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -279,7 +265,6 @@ class VideoDownBlock3d(nn.Module):
         in_channels,
         out_channels=None,
         num_layers=1,
-        dropout=0.0,
         resnet_eps=1e-6,
         resnet_act_fn="swish",
         spatio_temporal_scale=True,
@@ -294,7 +279,6 @@ class VideoDownBlock3d(nn.Module):
                 VideoResnetBlock3d(
                     in_channels=in_channels,
                     out_channels=in_channels,
-                    dropout=dropout,
                     eps=resnet_eps,
                     non_linearity=resnet_act_fn,
                     spatial_padding_mode=spatial_padding_mode,
@@ -341,6 +325,8 @@ class VideoDownBlock3d(nn.Module):
                         spatial_padding_mode=spatial_padding_mode,
                     )
                 )
+            else:
+                raise ValueError(f"Unsupported downsample_type {downsample_type!r}.")
 
     def forward(self, hidden_states, temb=None, generator=None, causal=True):
         for resnet in self.resnets:
@@ -353,11 +339,11 @@ class VideoDownBlock3d(nn.Module):
 
 class VideoMidBlock3d(nn.Module):
     """Refine video features at the bottleneck without changing resolution."""
+
     def __init__(
         self,
         in_channels,
         num_layers=1,
-        dropout=0.0,
         resnet_eps=1e-6,
         resnet_act_fn="swish",
         inject_noise=False,
@@ -374,7 +360,6 @@ class VideoMidBlock3d(nn.Module):
                 VideoResnetBlock3d(
                     in_channels=in_channels,
                     out_channels=in_channels,
-                    dropout=dropout,
                     eps=resnet_eps,
                     non_linearity=resnet_act_fn,
                     inject_noise=inject_noise,
@@ -398,12 +383,12 @@ class VideoMidBlock3d(nn.Module):
 
 class VideoUpBlock3d(nn.Module):
     """Refine video features, then double resolution along the configured axes."""
+
     def __init__(
         self,
         in_channels,
         out_channels=None,
         num_layers=1,
-        dropout=0.0,
         resnet_eps=1e-6,
         resnet_act_fn="swish",
         spatio_temporal_scale=True,
@@ -424,7 +409,6 @@ class VideoUpBlock3d(nn.Module):
             self.conv_in = VideoResnetBlock3d(
                 in_channels=in_channels,
                 out_channels=out_channels,
-                dropout=dropout,
                 eps=resnet_eps,
                 non_linearity=resnet_act_fn,
                 inject_noise=inject_noise,
@@ -440,6 +424,8 @@ class VideoUpBlock3d(nn.Module):
                 upsample_stride = (2, 1, 1)
             elif upsample_type == "spatiotemporal":
                 upsample_stride = (2, 2, 2)
+            else:
+                raise ValueError(f"Unsupported upsample_type {upsample_type!r}.")
             self.upsamplers.append(
                 VideoUpsampler3d(
                     in_channels=out_channels * upscale_factor,
@@ -455,7 +441,6 @@ class VideoUpBlock3d(nn.Module):
                 VideoResnetBlock3d(
                     in_channels=out_channels,
                     out_channels=out_channels,
-                    dropout=dropout,
                     eps=resnet_eps,
                     non_linearity=resnet_act_fn,
                     inject_noise=inject_noise,
@@ -549,7 +534,7 @@ class VideoEncoder3d(nn.Module):
     def forward(self, hidden_states, causal=None):
         p = self.patch_size
         p_t = self.patch_size_t
-        batch_size, num_channels, num_frames, height, width = hidden_states.shape
+        batch_size, _, num_frames, height, width = hidden_states.shape
         post_patch_num_frames = num_frames // p_t
         post_patch_height = height // p
         post_patch_width = width // p
@@ -674,7 +659,7 @@ class VideoDecoder3d(nn.Module):
         hidden_states = self.conv_out(hidden_states, causal=causal)
         p = self.patch_size
         p_t = self.patch_size_t
-        batch_size, num_channels, num_frames, height, width = hidden_states.shape
+        batch_size, _, num_frames, height, width = hidden_states.shape
         hidden_states = hidden_states.contiguous().reshape(batch_size, -1, p_t, p, p, num_frames, height, width)
         return hidden_states.permute(0, 1, 5, 2, 6, 4, 7, 3).flatten(6, 7).flatten(4, 5).flatten(2, 3)
 

@@ -1,8 +1,6 @@
 import collections
 from concurrent.futures import Future, InvalidStateError
-import copy
-from dataclasses import dataclass, replace
-import dataclasses
+from dataclasses import asdict, dataclass, replace
 import multiprocessing
 import multiprocessing.connection
 import os
@@ -13,12 +11,12 @@ import time
 import uuid
 import torch
 
-from src.config import GenerationSettings
+from src.config import RESIDENT_TEXT_ENCODER_MIN_VRAM_GB
 from src.device_memory import BYTES_PER_GB
 from src.engine.data_worker import DataWorkerConfig, data_worker_main
 from src.engine.pipeline_worker import PipelineWorkerConfig, pipeline_worker_main
-from src.engine.protocol import WakeSignal
-from src.engine.request import GenerationRequest, GenerationResult, RequestStatus
+from src.engine.request import GenerationRequest, GenerationResult
+from src.engine.worker_utils import WakeSignal
 from src.logging_utils import get_logger
 from src.parallelism.plan import plan_full_stack, plan_split
 from src.parallelism.topology import request_allowance_bytes
@@ -27,7 +25,6 @@ from src.profiling import ENABLED as PROFILING_ENABLED
 
 logger = get_logger(__name__)
 
-PIPELINE_ROLES = ("front", "back")
 TERMINATE_JOIN_SECONDS = 10.0
 KILL_JOIN_SECONDS = 5.0
 DURATION_AGING_WINDOW_SECONDS = 15.0
@@ -37,10 +34,7 @@ DURATION_AGING_WINDOW_SECONDS = 15.0
 class _RequestRecord:
     """Everything the coordinator tracks for one admitted request."""
     request_id: int
-    request: GenerationRequest
-    settings: GenerationSettings
     future: Future
-    status: RequestStatus
     started: float
 
 
@@ -50,6 +44,7 @@ class _PipelineLane:
         self.index = index
         self.record = None
         self.request_id = 0
+        self.duration_seconds = None
         self.front_released = True
         self.back_released = True
         self.error = None
@@ -131,14 +126,52 @@ class _BaseCoordinator:
                     "waiting for it; see its traceback in the process log."
                 )
 
+    def _prune_cancelled_submissions_locked(self):
+        if not self._submissions:
+            return
+        kept = collections.deque(item for item in self._submissions if not item[1].cancelled())
+        if len(kept) != len(self._submissions):
+            self._submissions = kept
+            self._submission_cond.notify_all()
+
+    def _has_submissions(self):
+        with self._submission_cond:
+            self._prune_cancelled_submissions_locked()
+            return bool(self._submissions)
+
+    def _pop_submission_locked(self, priority_key):
+        """Remove and return the highest-priority submission while aging older entries."""
+        if len(self._submissions) == 1:
+            return self._submissions.popleft()
+        now = time.monotonic()
+        default_duration = float(self.engine_config.generation.duration_seconds or self.engine_config.max_seconds)
+        oldest_submitted_at = min(item[2] for item in self._submissions)
+        if now - oldest_submitted_at >= DURATION_AGING_WINDOW_SECONDS:
+            selected_index = min(range(len(self._submissions)), key=lambda i: self._submissions[i][2])
+        else:
+            selected_index = min(
+                range(len(self._submissions)),
+                key=lambda i: priority_key(
+                    default_duration
+                    if self._submissions[i][0].duration_seconds is None
+                    else float(self._submissions[i][0].duration_seconds),
+                    self._submissions[i][2],
+                ),
+            )
+        selected = self._submissions[selected_index]
+        del self._submissions[selected_index]
+        return selected
+
     def submit(self, request):
         """Queue one request and return the Future its result arrives on."""
         if not isinstance(request, GenerationRequest):
             raise TypeError(f"request must be a GenerationRequest, got {type(request).__name__}.")
         future = Future()
         with self._submission_cond:
+            self._prune_cancelled_submissions_locked()
             while len(self._submissions) >= self.engine_config.queue_capacity and not self._closed.is_set():
                 self._submission_cond.wait()
+                self._prune_cancelled_submissions_locked()
             if self._closed.is_set():
                 raise RuntimeError("The engine is closed and cannot accept requests.")
             self._submissions.append((request, future, time.monotonic()))
@@ -178,27 +211,49 @@ class _BaseCoordinator:
 
     def _build_settings(self, request_id, request):
         return replace(
-            copy.deepcopy(self.engine_config.generation),
+            self.engine_config.generation,
             prompt=request.prompt,
             duration_seconds=request.duration_seconds,
-            higher_resolution=request.refine,
             image_path=request.image_path,
             output_name=f"result_{self._output_namespace}_{request_id}.mp4",
         )
 
+    @staticmethod
+    def _unlink_media_files(video_path, audio_path):
+        if video_path:
+            Path(video_path).unlink(missing_ok=True)
+        if audio_path:
+            Path(audio_path).unlink(missing_ok=True)
+
+    def _check_memory_budgets(self, budgets, *, error_header, error_footer):
+        """Log free vs. required VRAM for each worker and fail if any falls short."""
+        shortfall = []
+        for role_label, report, required_bytes, detail in budgets:
+            free_gb = report.get("free_gb")
+            if free_gb is None:
+                continue
+            required_gb = round(required_bytes / BYTES_PER_GB, 3)
+            device = report.get("device")
+            total_gb = report.get("total_gb")
+            logger.info(
+                f"{role_label} on {device} left {free_gb} GB of {total_gb} GB free "
+                f"against a {required_gb} GB budget{detail}"
+            )
+            if free_gb * BYTES_PER_GB < required_bytes:
+                shortfall.append(f"{role_label} on {device} has {free_gb} GB free and needs {required_gb} GB")
+        if shortfall:
+            raise RuntimeError(f"{error_header}: " + "; ".join(shortfall) + f". {error_footer}")
+
     def _publish_result(self, record, event):
         result = GenerationResult(
             request_id=record.request_id,
-            request=record.request,
             video_path=Path(event["video"]),
             audio_path=Path(event["audio"]),
             frames=int(event["frames"]),
             duration_seconds=float(event["duration_seconds"]),
         )
         if record.future.cancelled():
-            result.video_path.unlink(missing_ok=True)
-            result.audio_path.unlink(missing_ok=True)
-            record.status = RequestStatus.CANCELLED
+            self._unlink_media_files(result.video_path, result.audio_path)
             logger.info(f"Request {record.request_id} cancelled as its result became available")
             return
         try:
@@ -206,12 +261,9 @@ class _BaseCoordinator:
         except InvalidStateError:
             if not record.future.cancelled():
                 raise
-            result.video_path.unlink(missing_ok=True)
-            result.audio_path.unlink(missing_ok=True)
-            record.status = RequestStatus.CANCELLED
+            self._unlink_media_files(result.video_path, result.audio_path)
             logger.info(f"Request {record.request_id} cancelled as its result became available")
         else:
-            record.status = RequestStatus.COMPLETED
             self._completed += 1
             logger.info(
                 f"Request {record.request_id} finished in "
@@ -272,11 +324,10 @@ class _BaseCoordinator:
 
 class PipelineCoordinator(_BaseCoordinator):
     """Coordinates two pipeline-parallel GPU halves (front and back) across bounded lanes."""
+
     def __init__(self, engine_config, model_config, checkpoint_dir, results_dir, device_plan):
         super().__init__(engine_config, model_config, checkpoint_dir, results_dir, device_plan)
         self.lane_count = self.engine_config.lane_count
-        if self.lane_count < 1:
-            raise ValueError(f"lane_count must be positive, got {self.lane_count}.")
         self.split = plan_split(
             self.model_config.transformer.num_layers,
             self.engine_config.generation,
@@ -285,6 +336,8 @@ class PipelineCoordinator(_BaseCoordinator):
         logger.info(f"Pipeline split: {self.split.describe()}")
         self._lanes = [_PipelineLane(index) for index in range(self.lane_count)]
         self._decoding = {}
+        self._early_decode_events = {}
+        self._staged_peak_bytes = {}
         self._start_workers()
         try:
             self._handshake()
@@ -299,37 +352,25 @@ class PipelineCoordinator(_BaseCoordinator):
         )
 
     def _check_lane_budget(self):
-        required = request_allowance_bytes(self.model_config, self.engine_config) * self.lane_count
-        shortfall = []
-        for role in PIPELINE_ROLES:
-            report = self._memory_reports.get(role) or {}
-            if report.get("free_gb") is None:
-                continue
-            entry = {
-                "role": role,
-                "device": report.get("device"),
-                "free_gb": report["free_gb"],
-                "total_gb": report.get("total_gb"),
-                "required_gb": round(required / BYTES_PER_GB, 3),
-            }
-            logger.info(
-                f"The {role} half on {entry['device']} left {entry['free_gb']} GB of "
-                f"{entry['total_gb']} GB free for {self.lane_count} lane(s), against a "
-                f"{entry['required_gb']} GB allowance"
+        single_lane = request_allowance_bytes(self.model_config, self.engine_config)
+        lane_required = single_lane * self.lane_count
+        budgets = [
+            (
+                f"The {role} half",
+                self._memory_reports.get(role) or {},
+                max(lane_required, single_lane * max(0, self.lane_count - 1) + self._staged_peak_bytes.get(role, 0)),
+                f" for {self.lane_count} lane(s)",
             )
-            if entry["free_gb"] * BYTES_PER_GB < required:
-                shortfall.append(entry)
-        if shortfall:
-            raise RuntimeError(
-                f"Not enough device memory for {self.lane_count} request lane(s): "
-                + "; ".join(
-                    f"the {entry['role']} half on {entry['device']} has {entry['free_gb']} GB "
-                    f"free and needs {entry['required_gb']} GB"
-                    for entry in shortfall
-                )
-                + ". Lower lane_count, free the device, or lower lane_memory_multiple when the "
+            for role in ("front", "back")
+        ]
+        self._check_memory_budgets(
+            budgets,
+            error_header=f"Not enough device memory for {self.lane_count} request lane(s)",
+            error_footer=(
+                "Lower lane_count, free the device, or lower lane_memory_multiple when the "
                 "requests this engine serves are smaller than its configured maximum."
-            )
+            ),
+        )
 
     def _start_workers(self):
         self._configure_worker_env(threads_divisor=4)
@@ -370,8 +411,8 @@ class PipelineCoordinator(_BaseCoordinator):
 
     def _handshake(self):
         startup_timeout = self.engine_config.startup_timeout_seconds
-        split = dataclasses.asdict(self.split)
-        for role in PIPELINE_ROLES:
+        split = asdict(self.split)
+        for role in ("front", "back"):
             message = self._receive_startup(role, startup_timeout)
             if message.get("kind") == "crashed":
                 raise RuntimeError(f"The {role} half failed during startup: {message.get('error')}")
@@ -386,8 +427,9 @@ class PipelineCoordinator(_BaseCoordinator):
                 )
             if message.get("memory") is not None:
                 self._memory_reports[role] = message["memory"]
+            self._staged_peak_bytes[role] = int(message.get("staged_peak_bytes") or 0)
         self._check_lane_budget()
-        for role in PIPELINE_ROLES:
+        for role in ("front", "back"):
             self._connections[role].send({"kind": "start", "split": split})
 
     def _control_loop(self):
@@ -400,21 +442,22 @@ class PipelineCoordinator(_BaseCoordinator):
                 self._submission_cond.notify_all()
             for lane in self._lanes:
                 if lane.record is not None:
-                    lane.record.status = RequestStatus.FAILED
                     self._fail_future(lane.record.future, error)
                     self._release(lane)
             for record in self._decoding.values():
-                record.status = RequestStatus.FAILED
                 self._fail_future(record.future, error)
             self._decoding.clear()
+            for early in self._early_decode_events.values():
+                self._unlink_media_files(early.get("video"), early.get("audio"))
+            self._early_decode_events.clear()
             self._abandon_waiting(error)
             self._stop_workers(self.engine_config.failure_shutdown_grace_seconds)
 
     def _run_control_loop(self):
         wait_handles = [
             self._wake.read_fd,
-            *(self._connections[role] for role in PIPELINE_ROLES),
-            *(self._processes[role].sentinel for role in PIPELINE_ROLES),
+            *(self._connections[role] for role in ("front", "back")),
+            *(self._processes[role].sentinel for role in ("front", "back")),
         ]
         while True:
             self._wake.clear()
@@ -434,13 +477,13 @@ class PipelineCoordinator(_BaseCoordinator):
             has_admittable = (
                 not self._closed.is_set()
                 and any(lane.free() for lane in self._lanes)
-                and bool(self._submissions)
+                and self._has_submissions()
             )
-            if not has_admittable and not any(self._connections[role].poll() for role in PIPELINE_ROLES):
+            if not has_admittable and not any(self._connections[role].poll() for role in ("front", "back")):
                 multiprocessing.connection.wait(wait_handles, timeout=1.0)
 
     def _poll_events(self):
-        for role in PIPELINE_ROLES:
+        for role in ("front", "back"):
             connection = self._connections[role]
             while connection.poll():
                 try:
@@ -453,7 +496,7 @@ class PipelineCoordinator(_BaseCoordinator):
                         "what happened; see its traceback in the process log."
                     ) from error
                 self._handle_event(role, event)
-        for role in PIPELINE_ROLES:
+        for role in ("front", "back"):
             process = self._processes[role]
             if not process.is_alive():
                 process.join(timeout=2.0)
@@ -481,6 +524,8 @@ class PipelineCoordinator(_BaseCoordinator):
             return
         if kind == "prepared":
             if role == "front":
+                if event.get("duration_seconds") is not None:
+                    lane.duration_seconds = float(event["duration_seconds"])
                 self._send("back", {
                     "kind": "frames",
                     "request_id": event["request_id"],
@@ -495,14 +540,30 @@ class PipelineCoordinator(_BaseCoordinator):
                 })
             return
         if kind == "denoised":
+            decoder = event.get("decoder", "back")
+            early = self._early_decode_events.pop(event["request_id"], None)
+            if lane.cancel_requested:
+                if early is not None:
+                    self._discard_decode_event(early)
+                lane.back_released = True
+                if decoder != "front":
+                    self._finish_front(lane, decoding=False)
+                self._maybe_resolve(lane)
+                return
             record = lane.record
             if record is not None:
                 self._decoding[record.request_id] = record
                 lane.record = None
             lane.back_released = True
-            self._finish_front(lane, decoding=True)
+            if decoder != "front":
+                self._finish_front(lane, decoding=True)
             if lane.front_released and lane.back_released:
                 self._release(lane)
+            if early is not None:
+                if early.get("kind") == "completed":
+                    self._resolve_decoded(early)
+                else:
+                    self._fail_decoded(early)
             return
         if kind == "released":
             if role == "front":
@@ -523,6 +584,18 @@ class PipelineCoordinator(_BaseCoordinator):
             return
         logger.warning(f"The {role} worker sent an event the engine does not handle: {kind!r}")
 
+    def _pop_next_submission(self):
+        """Pair queued clip lengths with the active lane when possible, while aging older ones."""
+        active_durations = [
+            lane.duration_seconds
+            for lane in self._lanes
+            if not lane.free() and lane.duration_seconds is not None
+        ]
+        target = sum(active_durations) / len(active_durations) if active_durations else None
+        return self._pop_submission_locked(
+            lambda dur, ts: (abs(dur - target), dur, ts) if target is not None else (dur, ts)
+        )
+
     def _admit(self):
         if self._closed.is_set():
             return
@@ -531,9 +604,10 @@ class PipelineCoordinator(_BaseCoordinator):
             if lane is None:
                 return
             with self._submission_cond:
+                self._prune_cancelled_submissions_locked()
                 if not self._submissions:
                     return
-                request, future, _ = self._submissions.popleft()
+                request, future, _ = self._pop_next_submission()
                 self._submission_cond.notify()
             if future.cancelled():
                 continue
@@ -542,13 +616,13 @@ class PipelineCoordinator(_BaseCoordinator):
             settings = self._build_settings(request_id, request)
             lane.record = _RequestRecord(
                 request_id=request_id,
-                request=request,
-                settings=settings,
                 future=future,
-                status=RequestStatus.ADMITTED,
                 started=time.monotonic(),
             )
             lane.request_id = request_id
+            lane.duration_seconds = (
+                float(request.duration_seconds) if request.duration_seconds is not None else None
+            )
             lane.front_released = False
             lane.back_released = False
             lane.error = None
@@ -559,18 +633,15 @@ class PipelineCoordinator(_BaseCoordinator):
                 "lane": lane.index,
                 "settings": settings,
             }
-            for role in PIPELINE_ROLES:
+            for role in ("front", "back"):
                 self._send(role, message)
             logger.debug(
                 f"Request {request_id} admitted into lane {lane.index}: {settings.duration_seconds}s, "
-                f"refine {settings.higher_resolution}, reference image {settings.image_path or 'none'}, "
-                f"{len(settings.prompt)} char prompt"
+                f"reference image {settings.image_path or 'none'}, {len(settings.prompt)} char prompt"
             )
 
     def _request_cancel(self, lane):
         lane.cancel_requested = True
-        if lane.record is not None:
-            lane.record.status = RequestStatus.CANCELLED
         logger.info(f"Request {lane.request_id} cancelled by its caller")
         self._cancel_half("front", lane)
         self._cancel_half("back", lane)
@@ -597,21 +668,42 @@ class PipelineCoordinator(_BaseCoordinator):
             "decoding": decoding,
         })
 
+    def _discard_decode_event(self, event):
+        request_id = event["request_id"]
+        self._send("front", {"kind": "request_finished", "request_id": request_id})
+        self._unlink_media_files(event.get("video"), event.get("audio"))
+
+    def _has_active_request(self, request_id):
+        return any(
+            lane.request_id == request_id and lane.record is not None
+            for lane in self._lanes
+        )
+
     def _resolve_decoded(self, event):
         request_id = event["request_id"]
         record = self._decoding.pop(request_id, None)
-        self._send("front", {"kind": "request_finished", "request_id": request_id})
         if record is None:
+            if self._has_active_request(request_id):
+                # Front decoding can finish on GPU 0 before back's `denoised` IPC arrives.
+                self._early_decode_events[request_id] = event
+                return
+            self._discard_decode_event(event)
             return
+        self._send("front", {"kind": "request_finished", "request_id": request_id})
         self._publish_result(record, event)
 
     def _fail_decoded(self, event):
         request_id = event["request_id"]
         record = self._decoding.pop(request_id, None)
-        self._send("front", {"kind": "request_finished", "request_id": request_id})
-        if record is None or record.future.cancelled():
+        if record is None:
+            if self._has_active_request(request_id):
+                self._early_decode_events[request_id] = event
+                return
+            self._send("front", {"kind": "request_finished", "request_id": request_id})
             return
-        record.status = RequestStatus.FAILED
+        self._send("front", {"kind": "request_finished", "request_id": request_id})
+        if record.future.cancelled():
+            return
         self._fail_future(record.future, RuntimeError(event["error"]))
 
     def _maybe_resolve(self, lane):
@@ -621,10 +713,8 @@ class PipelineCoordinator(_BaseCoordinator):
         if record is None:
             return
         if lane.error is not None and not record.future.cancelled():
-            record.status = RequestStatus.FAILED
             self._fail_future(record.future, lane.error)
         else:
-            record.status = RequestStatus.CANCELLED
             if not record.future.done():
                 record.future.cancel()
             logger.info(f"Request {record.request_id} cancelled before it produced a result")
@@ -632,8 +722,13 @@ class PipelineCoordinator(_BaseCoordinator):
 
     def _release(self, lane):
         logger.debug(f"Releasing lane {lane.index}")
+        if lane.request_id:
+            early = self._early_decode_events.pop(lane.request_id, None)
+            if early is not None:
+                self._discard_decode_event(early)
         lane.record = None
         lane.request_id = 0
+        lane.duration_seconds = None
         lane.front_released = True
         lane.back_released = True
         lane.error = None
@@ -659,7 +754,18 @@ class DataCoordinator(_BaseCoordinator):
         self._next_replica = 0
         self._profile_pipe = None
         self._shared_text_encoder = None
-        if len(self._slots) > 1:
+        self._keep_text_encoder_on_gpu = self._should_keep_text_encoder_on_gpu(device_plan)
+        if self._keep_text_encoder_on_gpu:
+            if self.engine_config.keep_text_encoder_on_gpu is True:
+                logger.info(
+                    "Data-parallel text encoder residency: kept permanently on GPU (host staging disabled)"
+                )
+            else:
+                logger.info(
+                    f"Data-parallel text encoder residency: >= {RESIDENT_TEXT_ENCODER_MIN_VRAM_GB} GB "
+                    "VRAM detected; skipping shared host slabs so replicas stay GPU-resident while headroom allows"
+                )
+        elif len(self._slots) > 1:
             self._shared_text_encoder = load_shared_text_encoder_slabs(self.checkpoint_dir, torch.bfloat16)
         try:
             self._start_workers()
@@ -675,6 +781,16 @@ class DataCoordinator(_BaseCoordinator):
         logger.info(
             f"Engine ready in data mode ({device_plan.describe()}) with {len(self._slots)} replica(s) "
             f"and room for {self.engine_config.queue_capacity} waiting requests"
+        )
+
+    def _should_keep_text_encoder_on_gpu(self, device_plan):
+        """Decide whether data replicas may keep the text encoder on GPU instead of staging slabs."""
+        if self.engine_config.keep_text_encoder_on_gpu is not None:
+            return bool(self.engine_config.keep_text_encoder_on_gpu)
+        min_bytes = int(RESIDENT_TEXT_ENCODER_MIN_VRAM_GB * BYTES_PER_GB)
+        return all(
+            torch.cuda.get_device_properties(device_index).total_memory >= min_bytes
+            for device_index in device_plan.devices
         )
 
     def _close_shared_text_encoder(self):
@@ -702,7 +818,6 @@ class DataCoordinator(_BaseCoordinator):
                 self._profile_pipe, prof_child = context.Pipe()
             config = DataWorkerConfig(
                 role=slot.role,
-                replica_index=slot.index,
                 device_index=slot.device_index,
                 checkpoint_dir=str(self.checkpoint_dir),
                 results_dir=str(self.results_dir),
@@ -711,6 +826,11 @@ class DataCoordinator(_BaseCoordinator):
                 is_capture_owner=(slot.index == 0),
                 num_replicas=num_replicas,
                 use_shared_text_encoder=self._shared_text_encoder is not None,
+                keep_text_encoder_on_gpu=(
+                    self.engine_config.keep_text_encoder_on_gpu
+                    if self._keep_text_encoder_on_gpu
+                    else False
+                ),
             )
             process = context.Process(
                 target=data_worker_main,
@@ -735,39 +855,22 @@ class DataCoordinator(_BaseCoordinator):
 
     def _check_replica_budgets(self):
         activation_required = request_allowance_bytes(self.model_config, self.engine_config)
-        shortfall = []
+        activation_gb = round(activation_required / BYTES_PER_GB, 3)
+        budgets = []
         for slot in self._slots:
-            report = self._memory_reports.get(slot.role) or {}
-            if report.get("free_gb") is None:
-                continue
             staged_required = self._staged_peak_bytes.get(slot.role, 0)
-            required = max(activation_required, staged_required)
-            entry = {
-                "role": slot.role,
-                "device": report.get("device"),
-                "free_gb": report["free_gb"],
-                "total_gb": report.get("total_gb"),
-                "activation_gb": round(activation_required / BYTES_PER_GB, 3),
-                "staged_gb": round(staged_required / BYTES_PER_GB, 3),
-                "required_gb": round(required / BYTES_PER_GB, 3),
-            }
-            logger.info(
-                f"Replica {slot.role} on {entry['device']} left {entry['free_gb']} GB of "
-                f"{entry['total_gb']} GB free, against a {entry['required_gb']} GB single-request budget "
-                f"(activation allowance {entry['activation_gb']} GB, staged module peak {entry['staged_gb']} GB)"
-            )
-            if entry["free_gb"] * BYTES_PER_GB < required:
-                shortfall.append(entry)
-        if shortfall:
-            raise RuntimeError(
-                "Not enough device memory for data-parallel serving: "
-                + "; ".join(
-                    f"{entry['role']} on {entry['device']} has {entry['free_gb']} GB "
-                    f"free and needs {entry['required_gb']} GB"
-                    for entry in shortfall
-                )
-                + ". Lower lane_memory_multiple when serving shorter clips."
-            )
+            staged_gb = round(staged_required / BYTES_PER_GB, 3)
+            budgets.append((
+                f"Replica {slot.role}",
+                self._memory_reports.get(slot.role) or {},
+                max(activation_required, staged_required),
+                f" (activation allowance {activation_gb} GB, staged module peak {staged_gb} GB)",
+            ))
+        self._check_memory_budgets(
+            budgets,
+            error_header="Not enough device memory for data-parallel serving",
+            error_footer="Lower lane_memory_multiple when serving shorter clips.",
+        )
 
     def _handshake(self):
         startup_timeout = self.engine_config.startup_timeout_seconds
@@ -796,12 +899,10 @@ class DataCoordinator(_BaseCoordinator):
                 self._submission_cond.notify_all()
             for slot in self._slots:
                 if slot.record is not None:
-                    slot.record.status = RequestStatus.FAILED
                     self._fail_future(slot.record.future, error)
                     slot.record = None
                     slot.busy = False
             for _, record in self._writing.values():
-                record.status = RequestStatus.FAILED
                 self._fail_future(record.future, error)
             self._writing.clear()
             self._abandon_waiting(error)
@@ -821,7 +922,6 @@ class DataCoordinator(_BaseCoordinator):
                     and not slot.cancel_requested
                 ):
                     slot.cancel_requested = True
-                    slot.record.status = RequestStatus.CANCELLED
                     self._send(slot.role, {"kind": "cancel", "request_id": slot.request_id})
             active = any(slot.healthy and slot.busy for slot in self._slots) or bool(self._writing)
             if self._closed.is_set() and not active:
@@ -831,7 +931,7 @@ class DataCoordinator(_BaseCoordinator):
             has_admittable = (
                 not self._closed.is_set()
                 and any(slot.healthy and not slot.busy for slot in self._slots)
-                and bool(self._submissions)
+                and self._has_submissions()
             )
             healthy_conns = [self._connections[slot.role] for slot in self._slots if slot.healthy]
             if not has_admittable and not any(conn.poll() for conn in healthy_conns):
@@ -886,7 +986,6 @@ class DataCoordinator(_BaseCoordinator):
         if slot.record is not None:
             record = slot.record
             if not record.future.cancelled():
-                record.status = RequestStatus.FAILED
                 self._fail_future(record.future, error)
             if PROFILING_ENABLED and slot.index != 0:
                 self._send_profile_event({"op": "finish", "request_id": record.request_id})
@@ -897,7 +996,6 @@ class DataCoordinator(_BaseCoordinator):
         for req_id in [rid for rid, (owner, _) in self._writing.items() if owner == slot.role]:
             _, record = self._writing.pop(req_id)
             if not record.future.cancelled():
-                record.status = RequestStatus.FAILED
                 self._fail_future(record.future, error)
             if PROFILING_ENABLED and slot.index != 0:
                 self._send_profile_event({"op": "finish", "request_id": req_id})
@@ -924,6 +1022,10 @@ class DataCoordinator(_BaseCoordinator):
             return
         if kind == "gpu_free":
             if event.get("request_id") == slot.request_id:
+                logger.debug(
+                    f"Replica {slot.role} (cuda:{slot.device_index}) finished GPU work for "
+                    f"request {slot.request_id} and is ready to pull next queued request"
+                )
                 self._writing[slot.request_id] = (slot.role, slot.record)
                 slot.record = None
                 slot.request_id = 0
@@ -944,7 +1046,6 @@ class DataCoordinator(_BaseCoordinator):
             if PROFILING_ENABLED:
                 self._send_profile_event({"op": "finish", "request_id": req_id})
             if record is not None and not record.future.cancelled():
-                record.status = RequestStatus.FAILED
                 self._fail_future(record.future, RuntimeError(event["error"]))
             return
         if kind == "cancelled":
@@ -954,10 +1055,8 @@ class DataCoordinator(_BaseCoordinator):
                 slot.request_id = 0
                 slot.busy = False
                 slot.cancel_requested = False
-                if record is not None:
-                    record.status = RequestStatus.CANCELLED
-                    if not record.future.done():
-                        record.future.cancel()
+                if record is not None and not record.future.done():
+                    record.future.cancel()
             return
         if kind == "failed":
             if event.get("request_id") == slot.request_id:
@@ -967,33 +1066,13 @@ class DataCoordinator(_BaseCoordinator):
                 slot.busy = False
                 slot.cancel_requested = False
                 if record is not None and not record.future.cancelled():
-                    record.status = RequestStatus.FAILED
                     self._fail_future(record.future, RuntimeError(event["error"]))
             return
         logger.warning(f"Replica {slot.role} sent an event the engine does not handle: {kind!r}")
 
     def _pop_next_submission(self):
         """Prefer shorter queued clips to avoid head-of-line blocking, while aging older ones."""
-        if len(self._submissions) == 1:
-            return self._submissions.popleft()
-        now = time.monotonic()
-        default_duration = self.engine_config.generation.duration_seconds or self.engine_config.max_seconds
-        oldest_submitted_at = min(item[2] for item in self._submissions)
-        if now - oldest_submitted_at >= DURATION_AGING_WINDOW_SECONDS:
-            selected_index = min(range(len(self._submissions)), key=lambda i: self._submissions[i][2])
-        else:
-            selected_index = min(
-                range(len(self._submissions)),
-                key=lambda i: (
-                    default_duration
-                    if self._submissions[i][0].duration_seconds is None
-                    else float(self._submissions[i][0].duration_seconds),
-                    self._submissions[i][2],
-                ),
-            )
-        selected = self._submissions[selected_index]
-        del self._submissions[selected_index]
-        return selected
+        return self._pop_submission_locked(lambda dur, ts: (dur, ts))
 
     def _admit(self):
         if self._closed.is_set():
@@ -1009,6 +1088,7 @@ class DataCoordinator(_BaseCoordinator):
             if slot is None:
                 return
             with self._submission_cond:
+                self._prune_cancelled_submissions_locked()
                 if not self._submissions:
                     return
                 request, future, _ = self._pop_next_submission()
@@ -1021,10 +1101,7 @@ class DataCoordinator(_BaseCoordinator):
             settings = self._build_settings(request_id, request)
             slot.record = _RequestRecord(
                 request_id=request_id,
-                request=request,
-                settings=settings,
                 future=future,
-                status=RequestStatus.ADMITTED,
                 started=time.monotonic(),
             )
             slot.request_id = request_id
@@ -1037,6 +1114,6 @@ class DataCoordinator(_BaseCoordinator):
             })
             logger.debug(
                 f"Request {request_id} dispatched to {slot.role} (cuda:{slot.device_index}): "
-                f"{settings.duration_seconds}s, refine {settings.higher_resolution}, "
-                f"reference image {settings.image_path or 'none'}, {len(settings.prompt)} char prompt"
+                f"{settings.duration_seconds}s, reference image {settings.image_path or 'none'}, "
+                f"{len(settings.prompt)} char prompt"
             )

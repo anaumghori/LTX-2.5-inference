@@ -4,8 +4,24 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.model.attention_backend import AUDIO_TEXT, SHARED, VIDEO_SELF, VIDEO_TEXT, attention
+from src.model.attention_backend import SHARED, VIDEO_SELF, VIDEO_TEXT, attention
 from src.model.common import PixArtAlphaCombinedTimestepSizeEmbeddings
+
+# Attention projections that share an input tensor and fuse into one GEMM across all precisions:
+# (attention_submodule, fused_attribute, component_names).
+FUSED_ATTENTION_GROUPS = (
+    ("attn1", "to_qkv", ("to_q", "to_k", "to_v")),
+    ("video_to_audio_attn", "to_kv", ("to_k", "to_v")),
+)
+
+
+def classify_block_linear(path):
+    """The block index and block-relative name of a module path, or (None, path) outside a block."""
+    parts = path.split(".")
+    if len(parts) > 2 and parts[0] == "transformer_blocks" and parts[1].isdigit():
+        return int(parts[1]), ".".join(parts[2:])
+    return None, path
+
 
 def apply_interleaved_rotary_emb(x, freqs):
     """Rotate paired features by the given rotary encodings.
@@ -27,6 +43,7 @@ def apply_split_rotary_emb(x, freqs):
     first_out = torch.addcmul(first_x.mul(cos), second_x, sin, value=-1.0).to(x.dtype)
     second_out = torch.addcmul(second_x.mul(cos), first_x, sin).to(x.dtype)
     return torch.cat((first_out, second_out), dim=-1)
+
 
 torch._dynamo.config.recompile_limit = 64
 torch._dynamo.config.accumulated_recompile_limit = 1024
@@ -98,19 +115,14 @@ class AdaLayerNormSingle(nn.Module):
 
 
 class LTX2Attention(nn.Module):
-    """Multi-head attention with query/key normalization, rotary positions, and guidance hooks.
+    """Multi-head attention with query/key normalization, rotary positions, and guidance hooks."""
 
-    The same module serves self-attention, text cross-attention, and cross-modal
-    attention. Perturbation inputs let guidance passes weaken or bypass attention
-    without changing the module itself.
-    """
     def __init__(
         self,
         query_dim,
         heads=8,
         kv_heads=8,
         dim_head=64,
-        dropout=0.0,
         bias=True,
         cross_attention_dim=None,
         out_bias=True,
@@ -126,24 +138,22 @@ class LTX2Attention(nn.Module):
             raise ValueError(f"Only 'rms_norm_across_heads' is supported, got {qk_norm}.")
         self.head_dim = dim_head
         self.inner_dim = dim_head * heads
-        self.inner_kv_dim = self.inner_dim if kv_heads is None else dim_head * kv_heads
-        self.query_dim = query_dim
-        self.cross_attention_dim = cross_attention_dim if cross_attention_dim is not None else query_dim
+        self.inner_kv_dim = dim_head * kv_heads
+        kv_in_dim = cross_attention_dim if cross_attention_dim is not None else query_dim
         self.heads = heads
         self.rope_type = rope_type
-        # What this module attends over. The backend policy only differentiates the video
-        # self-attention shapes from everything else, which needs no further distinction.
         self.layer_role = layer_role
-        self.norm_q = torch.nn.RMSNorm(dim_head * heads, eps=norm_eps, elementwise_affine=norm_elementwise_affine)
-        self.norm_k = torch.nn.RMSNorm(dim_head * kv_heads, eps=norm_eps, elementwise_affine=norm_elementwise_affine)
-        self.to_q = torch.nn.Linear(query_dim, self.inner_dim, bias=bias)
-        self.to_k = torch.nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=bias)
-        self.to_v = torch.nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=bias)
-        self.to_out = torch.nn.ModuleList([])
-        self.to_out.append(torch.nn.Linear(self.inner_dim, query_dim, bias=out_bias))
-        self.to_out.append(torch.nn.Dropout(dropout))
+        self.norm_q = nn.RMSNorm(dim_head * heads, eps=norm_eps, elementwise_affine=norm_elementwise_affine)
+        self.norm_k = nn.RMSNorm(dim_head * kv_heads, eps=norm_eps, elementwise_affine=norm_elementwise_affine)
+        self.to_q = nn.Linear(query_dim, self.inner_dim, bias=bias)
+        self.to_k = nn.Linear(kv_in_dim, self.inner_kv_dim, bias=bias)
+        self.to_v = nn.Linear(kv_in_dim, self.inner_kv_dim, bias=bias)
+        self.to_qkv = None
+        self.to_kv = None
+        # ModuleList preserves the `to_out.0.*` checkpoint weight keys.
+        self.to_out = nn.ModuleList([nn.Linear(self.inner_dim, query_dim, bias=out_bias)])
         if apply_gated_attention:
-            self.to_gate_logits = torch.nn.Linear(query_dim, heads, bias=True)
+            self.to_gate_logits = nn.Linear(query_dim, heads, bias=True)
         else:
             self.to_gate_logits = None
 
@@ -154,51 +164,45 @@ class LTX2Attention(nn.Module):
         attention_mask=None,
         query_rotary_emb=None,
         key_rotary_emb=None,
-        perturbation_mask=None,
-        all_perturbed=None,
+        all_perturbed=False,
     ):
-        """Run attention over the inputs, optionally perturbed for guidance.
-
-        Args:
-            hidden_states: Query-side tokens.
-            encoder_hidden_states: Key/value tokens. Defaults to self-attention.
-            attention_mask: Additive mask broadcast across heads and queries.
-            query_rotary_emb: Rotary encodings for the queries.
-            key_rotary_emb: Rotary encodings for the keys. Falls back to the query ones.
-            perturbation_mask: Per-token blend between normal output and values.
-            all_perturbed: Skip attention entirely and return projected values.
-
-        Returns:
-            The attention output after projection and dropout.
-        """
+        """Run attention over the inputs, optionally bypassing attention for STG guidance."""
         query_len = hidden_states.shape[1]
         if attention_mask is not None:
             attention_mask = attention_mask.to(dtype=hidden_states.dtype)
-            if attention_mask.ndim == 2:
-                attention_mask = ((1 - attention_mask) * -10000.0).unsqueeze(1).unsqueeze(2)
-                attention_mask = attention_mask.expand(-1, self.heads, query_len, -1)
-            elif attention_mask.ndim == 3 and attention_mask.shape[1] == 1:
+            if attention_mask.ndim == 3 and attention_mask.shape[1] == 1:
                 attention_mask = attention_mask.unsqueeze(2).expand(-1, self.heads, query_len, -1)
-            elif attention_mask.ndim == 3:
-                attention_mask = attention_mask.unsqueeze(1).expand(-1, self.heads, -1, -1)
             elif attention_mask.ndim == 4 and attention_mask.shape[1] == 1:
                 attention_mask = attention_mask.expand(-1, self.heads, -1, -1)
         if encoder_hidden_states is None:
             encoder_hidden_states = hidden_states
         if self.to_gate_logits is not None:
             gate_logits = self.to_gate_logits(hidden_states)
-        value = self.to_v(encoder_hidden_states)
-        if all_perturbed is None and perturbation_mask is not None:
-            all_perturbed = bool(torch.all(perturbation_mask == 0))
+        if self.to_qkv is not None:
+            if encoder_hidden_states is not hidden_states:
+                raise RuntimeError(
+                    "Fused to_qkv attention only supports self-attention where "
+                    "encoder_hidden_states is hidden_states."
+                )
+            query, key, value = self.to_qkv(hidden_states).split(
+                (self.inner_dim, self.inner_kv_dim, self.inner_kv_dim), dim=-1
+            )
+        elif self.to_kv is not None:
+            key, value = self.to_kv(encoder_hidden_states).split(
+                (self.inner_kv_dim, self.inner_kv_dim), dim=-1
+            )
+            query = None if all_perturbed else self.to_q(hidden_states)
+        else:
+            value = self.to_v(encoder_hidden_states)
+            query = None if all_perturbed else self.to_q(hidden_states)
+            key = None if all_perturbed else self.to_k(encoder_hidden_states)
         if all_perturbed:
             hidden_states = value
             if self.to_gate_logits is not None:
                 hidden_states = hidden_states.unflatten(2, (self.heads, -1))
                 gates = 2.0 * torch.sigmoid(gate_logits)
                 hidden_states = (hidden_states * gates.unsqueeze(-1)).flatten(2, 3)
-            return self.to_out[0](hidden_states)  # to_out[1] is a zero-probability dropout
-        query = self.to_q(hidden_states)
-        key = self.to_k(encoder_hidden_states)
+            return self.to_out[0](hidden_states)
         query = self.norm_q(query)
         key = self.norm_k(key)
         if query_rotary_emb is not None and self.rope_type == "interleaved":
@@ -216,25 +220,19 @@ class LTX2Attention(nn.Module):
                 key, key_rotary_emb if key_rotary_emb is not None else query_rotary_emb
             )
         value_reshaped = value.unflatten(2, (self.heads, -1)).transpose(1, 2)
+        if self.to_qkv is not None or self.to_kv is not None:
+            value_reshaped = value_reshaped.contiguous()
         hidden_states = attention(
             query, key, value_reshaped, attention_mask, role=self.layer_role
         )
-        if perturbation_mask is not None:
-            # Partial perturbation blends each token between its values and the full
-            # attention result, so guidance can weaken attention instead of removing it.
-            hidden_states = hidden_states.transpose(1, 2).flatten(2, 3).to(query.dtype)
-            hidden_states = torch.lerp(value, hidden_states, perturbation_mask)
-            if self.to_gate_logits is not None:
-                gates = 2.0 * torch.sigmoid(gate_logits)
-                hidden_states = (hidden_states.unflatten(2, (self.heads, -1)) * gates.unsqueeze(-1)).flatten(2, 3)
-        elif self.to_gate_logits is not None:
+        if self.to_gate_logits is not None:
             # Keep the (B, N, H, D) transpose as a view so gating writes directly into the
             # contiguous output layout instead of copying once for flatten and again for gating.
             gates = 2.0 * torch.sigmoid(gate_logits)
             hidden_states = (hidden_states.transpose(1, 2).to(query.dtype) * gates.unsqueeze(-1)).flatten(2, 3)
         else:
             hidden_states = hidden_states.transpose(1, 2).flatten(2, 3).to(query.dtype)
-        return self.to_out[0](hidden_states)  # to_out[1] is a zero-probability dropout
+        return self.to_out[0](hidden_states)
 
 
 def _select_mod(param, ref_token_mask):
@@ -332,7 +330,7 @@ class LTX2VideoTransformerBlock(nn.Module):
             qk_norm=qk_norm,
             rope_type=rope_type,
             apply_gated_attention=audio_gated_attn,
-            layer_role=AUDIO_TEXT,
+            layer_role=SHARED,
         )
         self.audio_to_video_norm = nn.RMSNorm(dim, eps=eps, elementwise_affine=elementwise_affine)
         self.audio_to_video_attn = LTX2Attention(
@@ -406,55 +404,13 @@ class LTX2VideoTransformerBlock(nn.Module):
         ca_audio_rotary_emb=None,
         encoder_attention_mask=None,
         audio_encoder_attention_mask=None,
-        self_attention_mask=None,
-        audio_self_attention_mask=None,
-        a2v_cross_attention_mask=None,
-        v2a_cross_attention_mask=None,
         use_a2v_cross_attention=True,
         use_v2a_cross_attention=True,
-        perturbation_mask=None,
-        all_perturbed=None,
+        all_perturbed=False,
         ref_token_mask=None,
     ):
-        """Run one joint video-audio refinement step.
-
-        Video and audio streams pass through self-attention, text cross-attention,
-        cross-modal attention and feed-forward layers in that order, each steered
-        by its own timestep modulation. Perturbation inputs only take effect in
-        blocks built with perturbed attention, which is how guidance compares
-        normal and weakened attention.
-
-        Args:
-            hidden_states: Video tokens.
-            audio_hidden_states: Audio tokens.
-            encoder_hidden_states: Video text conditioning.
-            audio_encoder_hidden_states: Audio text conditioning.
-            temb: Video timestep modulation values.
-            temb_audio: Audio timestep modulation values.
-            temb_ca_scale_shift: Cross-modal scale/shift modulation for video.
-            temb_ca_audio_scale_shift: Cross-modal scale/shift modulation for audio.
-            temb_ca_gate: Cross-modal gate modulation for video.
-            temb_ca_audio_gate: Cross-modal gate modulation for audio.
-            temb_prompt: Optional prompt modulation for video.
-            temb_prompt_audio: Optional prompt modulation for audio.
-            video_rotary_emb: Rotary encodings for video self-attention.
-            audio_rotary_emb: Rotary encodings for audio self-attention.
-            ca_video_rotary_emb: Rotary encodings for video cross-modal attention.
-            ca_audio_rotary_emb: Rotary encodings for audio cross-modal attention.
-            encoder_attention_mask: Mask for video text attention.
-            audio_encoder_attention_mask: Mask for audio text attention.
-            self_attention_mask: Mask for video self-attention.
-            audio_self_attention_mask: Mask for audio self-attention.
-            a2v_cross_attention_mask: Mask for audio-to-video attention.
-            v2a_cross_attention_mask: Mask for video-to-audio attention.
-            use_a2v_cross_attention: Disable to isolate video from audio.
-            use_v2a_cross_attention: Disable to isolate audio from video.
-            perturbation_mask: Per-token attention weakening for guidance.
-            all_perturbed: Bypass attention entirely for guidance.
-
-        Returns:
-            The refined video and audio tokens.
-        """
+        """Run one joint video-audio refinement step across self, text, cross-modal, and FFN layers.
+        `ref_token_mask` selects frame-0 vs remaining-token AdaLN parameters for I2V conditioning."""
         batch_size = hidden_states.size(0)
         video_ada_params = self.get_mod_params(self.scale_shift_table, temb, batch_size)
         if ref_token_mask is not None:
@@ -464,16 +420,12 @@ class LTX2VideoTransformerBlock(nn.Module):
             shift_text_q, scale_text_q, gate_text_q = video_ada_params[6:9]
         norm_hidden_states = self.norm1(hidden_states)
         norm_hidden_states = norm_hidden_states * (1 + scale_msa) + shift_msa
-        video_self_attn_args = {
-            "hidden_states": norm_hidden_states,
-            "encoder_hidden_states": None,
-            "query_rotary_emb": video_rotary_emb,
-            "attention_mask": self_attention_mask,
-        }
-        if self.perturbed_attn:
-            video_self_attn_args["perturbation_mask"] = perturbation_mask
-            video_self_attn_args["all_perturbed"] = all_perturbed
-        attn_hidden_states = self.attn1(**video_self_attn_args)
+        attn_hidden_states = self.attn1(
+            hidden_states=norm_hidden_states,
+            encoder_hidden_states=None,
+            query_rotary_emb=video_rotary_emb,
+            all_perturbed=all_perturbed if self.perturbed_attn else False,
+        )
         hidden_states = hidden_states + attn_hidden_states * gate_msa
         audio_ada_params = self.get_mod_params(self.audio_scale_shift_table, temb_audio, batch_size)
         (
@@ -488,16 +440,12 @@ class LTX2VideoTransformerBlock(nn.Module):
             audio_shift_text_q, audio_scale_text_q, audio_gate_text_q = audio_ada_params[6:9]
         norm_audio_hidden_states = self.audio_norm1(audio_hidden_states)
         norm_audio_hidden_states = norm_audio_hidden_states * (1 + audio_scale_msa) + audio_shift_msa
-        audio_self_attn_args = {
-            "hidden_states": norm_audio_hidden_states,
-            "encoder_hidden_states": None,
-            "query_rotary_emb": audio_rotary_emb,
-            "attention_mask": audio_self_attention_mask,
-        }
-        if self.perturbed_attn:
-            audio_self_attn_args["perturbation_mask"] = perturbation_mask
-            audio_self_attn_args["all_perturbed"] = all_perturbed
-        attn_audio_hidden_states = self.audio_attn1(**audio_self_attn_args)
+        attn_audio_hidden_states = self.audio_attn1(
+            hidden_states=norm_audio_hidden_states,
+            encoder_hidden_states=None,
+            query_rotary_emb=audio_rotary_emb,
+            all_perturbed=all_perturbed if self.perturbed_attn else False,
+        )
         audio_hidden_states = audio_hidden_states + attn_audio_hidden_states * audio_gate_msa
         if self.cross_attn_adaln:
             if temb_prompt is not None:
@@ -505,8 +453,6 @@ class LTX2VideoTransformerBlock(nn.Module):
                     self.prompt_scale_shift_table, temb_prompt, batch_size
                 )
             else:
-                # Without prompt modulation the table values are used as-is, giving a
-                # fixed conditioning shift learned in training.
                 shift_text_kv, scale_text_kv = self.prompt_scale_shift_table[None, None].to(
                     device=hidden_states.device, dtype=hidden_states.dtype
                 ).unbind(dim=2)
@@ -554,7 +500,7 @@ class LTX2VideoTransformerBlock(nn.Module):
             video_ca_ada_params = self.get_mod_params(video_per_layer_ca_scale_shift, temb_ca_scale_shift, batch_size)
             video_ca_gate_param = self.get_mod_params(video_per_layer_ca_gate, temb_ca_gate, batch_size)
             video_a2v_ca_scale, video_a2v_ca_shift, video_v2a_ca_scale, video_v2a_ca_shift = video_ca_ada_params
-            a2v_gate = video_ca_gate_param[0].squeeze(2)
+            a2v_gate = video_ca_gate_param[0]
             audio_per_layer_ca_scale_shift = self.audio_a2v_cross_attn_scale_shift_table[:4, :]
             audio_per_layer_ca_gate = self.audio_a2v_cross_attn_scale_shift_table[4:, :]
             audio_ca_ada_params = self.get_mod_params(
@@ -562,37 +508,29 @@ class LTX2VideoTransformerBlock(nn.Module):
             )
             audio_ca_gate_param = self.get_mod_params(audio_per_layer_ca_gate, temb_ca_audio_gate, batch_size)
             audio_a2v_ca_scale, audio_a2v_ca_shift, audio_v2a_ca_scale, audio_v2a_ca_shift = audio_ca_ada_params
-            v2a_gate = audio_ca_gate_param[0].squeeze(2)
+            v2a_gate = audio_ca_gate_param[0]
             if use_a2v_cross_attention:
-                mod_norm_hidden_states = (
-                    norm_hidden_states * (1 + video_a2v_ca_scale.squeeze(2)) + video_a2v_ca_shift.squeeze(2)
-                )
+                mod_norm_hidden_states = norm_hidden_states * (1 + video_a2v_ca_scale) + video_a2v_ca_shift
                 mod_norm_audio_hidden_states = (
-                    norm_audio_hidden_states * (1 + audio_a2v_ca_scale.squeeze(2))
-                    + audio_a2v_ca_shift.squeeze(2)
+                    norm_audio_hidden_states * (1 + audio_a2v_ca_scale) + audio_a2v_ca_shift
                 )
                 a2v_attn_hidden_states = self.audio_to_video_attn(
                     mod_norm_hidden_states,
                     encoder_hidden_states=mod_norm_audio_hidden_states,
                     query_rotary_emb=ca_video_rotary_emb,
                     key_rotary_emb=ca_audio_rotary_emb,
-                    attention_mask=a2v_cross_attention_mask,
                 )
                 hidden_states = hidden_states + a2v_gate * a2v_attn_hidden_states
             if use_v2a_cross_attention:
-                mod_norm_hidden_states = (
-                    norm_hidden_states * (1 + video_v2a_ca_scale.squeeze(2)) + video_v2a_ca_shift.squeeze(2)
-                )
+                mod_norm_hidden_states = norm_hidden_states * (1 + video_v2a_ca_scale) + video_v2a_ca_shift
                 mod_norm_audio_hidden_states = (
-                    norm_audio_hidden_states * (1 + audio_v2a_ca_scale.squeeze(2))
-                    + audio_v2a_ca_shift.squeeze(2)
+                    norm_audio_hidden_states * (1 + audio_v2a_ca_scale) + audio_v2a_ca_shift
                 )
                 v2a_attn_hidden_states = self.video_to_audio_attn(
                     mod_norm_audio_hidden_states,
                     encoder_hidden_states=mod_norm_hidden_states,
                     query_rotary_emb=ca_audio_rotary_emb,
                     key_rotary_emb=ca_video_rotary_emb,
-                    attention_mask=v2a_cross_attention_mask,
                 )
                 audio_hidden_states = audio_hidden_states + v2a_gate * v2a_attn_hidden_states
         norm_hidden_states = self.norm3(hidden_states) * (1 + scale_mlp) + shift_mlp
@@ -642,7 +580,6 @@ class RotaryPosEmbed(nn.Module):
         self.base_width = base_width
         self.sampling_rate = sampling_rate
         self.hop_length = hop_length
-        self.audio_latents_per_second = float(sampling_rate) / float(hop_length) / float(scale_factors[0])
         self.scale_factors = scale_factors
         self.theta = theta
         self.causal_offset = causal_offset
@@ -736,14 +673,14 @@ class RotaryPosEmbed(nn.Module):
             if pad_size != 0:
                 cos_padding = torch.ones_like(cos_freq[:, :, :pad_size])
                 sin_padding = torch.zeros_like(sin_freq[:, :, :pad_size])
-                cos_freq = torch.concatenate([cos_padding, cos_freq], axis=-1)
-                sin_freq = torch.concatenate([sin_padding, sin_freq], axis=-1)
+                cos_freq = torch.cat([cos_padding, cos_freq], dim=-1)
+                sin_freq = torch.cat([sin_padding, sin_freq], dim=-1)
             b = cos_freq.shape[0]
             t = cos_freq.shape[1]
             cos_freq = cos_freq.reshape(b, t, self.num_attention_heads, -1)
             sin_freq = sin_freq.reshape(b, t, self.num_attention_heads, -1)
-            cos_freqs = torch.swapaxes(cos_freq, 1, 2)
-            sin_freqs = torch.swapaxes(sin_freq, 1, 2)
+            cos_freqs = cos_freq.transpose(1, 2)
+            sin_freqs = sin_freq.transpose(1, 2)
         return cos_freqs, sin_freqs
 
 
@@ -754,6 +691,7 @@ class _ForeignBlock(nn.Module):
 
     def forward(self, *args, **kwargs):
         raise RuntimeError(f"Block {self.index} is held by the other half and cannot run here.")
+
 
 # A pass sends its conditioning in two parts with different lifetimes. The timestep-derived
 # part changes every step; the prompt-derived part does not change within a stage at a given
@@ -831,6 +769,28 @@ class PassConditioning:
             audio_encoder_attention_mask=last(self.audio_encoder_attention_mask),
         )
 
+    def clone_step_tensors(self):
+        """Return a copy whose step-varying tensors own independent storage."""
+        def clone_opt(tensor):
+            return None if tensor is None else tensor.clone()
+
+        return PassConditioning(
+            temb=self.temb.clone(),
+            temb_audio=self.temb_audio.clone(),
+            embedded_timestep=self.embedded_timestep.clone(),
+            audio_embedded_timestep=self.audio_embedded_timestep.clone(),
+            temb_prompt=clone_opt(self.temb_prompt),
+            temb_prompt_audio=clone_opt(self.temb_prompt_audio),
+            temb_ca_scale_shift=self.temb_ca_scale_shift.clone(),
+            temb_ca_audio_scale_shift=self.temb_ca_audio_scale_shift.clone(),
+            temb_ca_gate=self.temb_ca_gate.clone(),
+            temb_ca_audio_gate=self.temb_ca_audio_gate.clone(),
+            encoder_hidden_states=self.encoder_hidden_states,
+            audio_encoder_hidden_states=self.audio_encoder_hidden_states,
+            encoder_attention_mask=self.encoder_attention_mask,
+            audio_encoder_attention_mask=self.audio_encoder_attention_mask,
+        )
+
     @classmethod
     def from_tensors(cls, step, stage):
         """Rebuild the conditioning from the step-varying and stage-constant parts."""
@@ -867,7 +827,7 @@ class PassConditioning:
 
 
 class VideoTransformer(nn.Module):
-    def __init__(self, config, *, block_range, with_input=True, with_output=True, compile_blocks=True):
+    def __init__(self, config, *, block_range, with_input=True, with_output=True, compile_blocks=False):
         """Build one GPU side of the transformer.
 
         Only the components this side owns are constructed, so a worker never materialises
@@ -1058,20 +1018,16 @@ class VideoTransformer(nn.Module):
         encoder_hidden_states,
         audio_encoder_hidden_states,
         audio_timestep=None,
-        audio_sigma=None,
         encoder_attention_mask=None,
         audio_encoder_attention_mask=None,
         video_keyframes_mask=None,
-        use_cross_timestep=True,
-        prompts_projected=False,
     ):
-        """Project this pass's latents and derive every value its blocks need"""
+        """Project this pass's latents and derive every conditioning value its blocks need."""
         if not self.with_input:
-            raise RuntimeError("This half does not hold the transformer's input machinery.")
+            raise RuntimeError("Input machinery is not loaded on this VideoTransformer.")
         config = self.config
         batch_size = hidden_states.size(0)
         audio_timestep = audio_timestep if audio_timestep is not None else timestep
-        audio_sigma = audio_sigma if audio_sigma is not None else sigma
         if encoder_attention_mask is not None and encoder_attention_mask.ndim == 2:
             encoder_attention_mask = (1 - encoder_attention_mask.to(hidden_states.dtype)) * -10000.0
             encoder_attention_mask = encoder_attention_mask.unsqueeze(1)
@@ -1081,8 +1037,6 @@ class VideoTransformer(nn.Module):
         hidden_states = self.proj_in(hidden_states)
         audio_hidden_states = self.audio_proj_in(audio_hidden_states)
         if config.use_keyframes_abs_pos_embedding and video_keyframes_mask is not None:
-            # Keyframe tokens get an extra learned marker so the model can tell
-            # reference frames apart from freely generated ones.
             marker = (video_keyframes_mask > 0).to(dtype=hidden_states.dtype)
             hidden_states = hidden_states + marker * self.keyframes_abs_pos_embedding.to(dtype=hidden_states.dtype)
         timestep_cross_attn_gate_scale_factor = (
@@ -1099,13 +1053,13 @@ class VideoTransformer(nn.Module):
         if self.prompt_modulation and config.use_prompt_adaln_single:
             temb_prompt, _ = self.prompt_adaln(sigma.flatten(), hidden_dtype=hidden_states.dtype)
             temb_prompt_audio, _ = self.audio_prompt_adaln(
-                audio_sigma.flatten(), hidden_dtype=audio_hidden_states.dtype
+                sigma.flatten(), hidden_dtype=audio_hidden_states.dtype
             )
             temb_prompt = temb_prompt.view(batch_size, -1, temb_prompt.size(-1))
             temb_prompt_audio = temb_prompt_audio.view(batch_size, -1, temb_prompt_audio.size(-1))
         else:
             temb_prompt = temb_prompt_audio = None
-        video_ca_timestep = audio_sigma.flatten() if use_cross_timestep else timestep.flatten()
+        video_ca_timestep = sigma.flatten()
         video_cross_attn_scale_shift, _ = self.av_cross_attn_video_scale_shift(
             video_ca_timestep, hidden_dtype=hidden_states.dtype
         )
@@ -1115,7 +1069,7 @@ class VideoTransformer(nn.Module):
         )
         video_cross_attn_scale_shift = video_cross_attn_scale_shift.view(batch_size, -1, video_cross_attn_scale_shift.shape[-1])
         video_cross_attn_a2v_gate = video_cross_attn_a2v_gate.view(batch_size, -1, video_cross_attn_a2v_gate.shape[-1])
-        audio_ca_timestep = sigma.flatten() if use_cross_timestep else audio_timestep.flatten()
+        audio_ca_timestep = sigma.flatten()
         audio_cross_attn_scale_shift, _ = self.av_cross_attn_audio_scale_shift(
             audio_ca_timestep, hidden_dtype=audio_hidden_states.dtype
         )
@@ -1125,11 +1079,6 @@ class VideoTransformer(nn.Module):
         )
         audio_cross_attn_scale_shift = audio_cross_attn_scale_shift.view(batch_size, -1, audio_cross_attn_scale_shift.shape[-1])
         audio_cross_attn_v2a_gate = audio_cross_attn_v2a_gate.view(batch_size, -1, audio_cross_attn_v2a_gate.shape[-1])
-        if config.use_prompt_embeddings and not prompts_projected:
-            encoder_hidden_states = self.caption_projection(encoder_hidden_states)
-            encoder_hidden_states = encoder_hidden_states.view(batch_size, -1, hidden_states.size(-1))
-            audio_encoder_hidden_states = self.audio_caption_projection(audio_encoder_hidden_states)
-            audio_encoder_hidden_states = audio_encoder_hidden_states.view(batch_size, -1, audio_hidden_states.size(-1))
         return hidden_states, audio_hidden_states, PassConditioning(
             temb=temb,
             temb_audio=temb_audio,
@@ -1165,10 +1114,7 @@ class VideoTransformer(nn.Module):
         capture_block=None,
         captured_states=None,
         perturb_blocks=(),
-        perturbation_mask=None,
-        all_perturbed=False,
         isolate_modalities=False,
-        video_self_attention_mask=None,
         ref_token_mask=None,
     ):
         if not 0 <= lo < hi <= len(self.transformer_blocks):
@@ -1189,12 +1135,7 @@ class VideoTransformer(nn.Module):
         encoder_attention_mask = conditioning.encoder_attention_mask
         audio_encoder_attention_mask = conditioning.audio_encoder_attention_mask
         stg_blocks = set(perturb_blocks)
-        if len(stg_blocks) > 0 and perturbation_mask is None:
-            all_perturbed = True
-        if perturbation_mask is not None:
-            if perturbation_mask.ndim == 1:
-                perturbation_mask = perturbation_mask[:, None, None]
-            all_perturbed = all_perturbed or bool(torch.all(perturbation_mask == 0))
+        all_perturbed = len(stg_blocks) > 0
         blocks = self.compiled_stage1_blocks if stage == 0 else self.compiled_stage2_blocks
         region_start = cache.replay_start if cache is not None else None
         region_end = cache.replay_end if cache is not None else None
@@ -1231,8 +1172,6 @@ class VideoTransformer(nn.Module):
                     hidden_states[-1:].clone(),
                     audio_hidden_states[-1:].clone(),
                 )
-            block_perturbation_mask = perturbation_mask if block_idx in stg_blocks else None
-            block_all_perturbed = all_perturbed if block_idx in stg_blocks else False
             hidden_states, audio_hidden_states = block(
                 hidden_states=hidden_states,
                 audio_hidden_states=audio_hidden_states,
@@ -1252,14 +1191,9 @@ class VideoTransformer(nn.Module):
                 ca_audio_rotary_emb=audio_cross_attn_rotary_emb,
                 encoder_attention_mask=encoder_attention_mask,
                 audio_encoder_attention_mask=audio_encoder_attention_mask,
-                self_attention_mask=video_self_attention_mask,
-                audio_self_attention_mask=None,
-                a2v_cross_attention_mask=None,
-                v2a_cross_attention_mask=None,
                 use_a2v_cross_attention=not isolate_modalities,
                 use_v2a_cross_attention=not isolate_modalities,
-                perturbation_mask=block_perturbation_mask,
-                all_perturbed=block_all_perturbed,
+                all_perturbed=all_perturbed if block_idx in stg_blocks else False,
                 ref_token_mask=ref_token_mask,
             )
         if cache is not None and not reuse and cache.should_record():

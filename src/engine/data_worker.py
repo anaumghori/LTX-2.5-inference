@@ -5,14 +5,22 @@ import os
 import queue
 import threading
 import time
+from typing import Optional
 import torch
 
 from src.config import EngineConfig
 from src.device_memory import device_memory, release_device_memory
 from src.engine.media import PINNED_POOL_LIMIT, PinnedOutputPool, WriteJob, copy_decoded_to_host, write_media_files
-from src.engine.protocol import WakeSignal
+from src.engine.worker_utils import (
+    IDLE_SLEEP_SECONDS,
+    STALL_CHECK_SECONDS,
+    STALL_EXIT_CODE,
+    WakeSignal,
+    configure_worker_threads,
+    receive_control,
+    verify_and_log_attention,
+)
 from src.logging_utils import get_logger
-from src.model.attention_backend import verify_attention_backends
 from src.model.common import default_float_dtype
 from src.model.weights import load_model_configs
 from src.parallelism.plan import FullStackPlan
@@ -36,10 +44,6 @@ from src.profiling import (
 
 logger = get_logger(__name__)
 
-IDLE_SLEEP_SECONDS = 0.05
-STALL_CHECK_SECONDS = 5.0
-STALL_EXIT_CODE = 4
-
 
 class _RequestCancelled(Exception):
     """Raised inside the worker between steps when the engine cancels the in-flight request."""
@@ -48,7 +52,7 @@ class _RequestCancelled(Exception):
 @dataclasses.dataclass
 class _CopyJob:
     """One finished request's decoded tensors queued for the pinned host copy."""
-    request: int
+    request_id: int
     output_name: str
     video: object
     audio: object
@@ -59,7 +63,6 @@ class _CopyJob:
 class DataWorkerConfig:
     """Everything a data-parallel replica worker needs, handed over at spawn time."""
     role: str
-    replica_index: int
     device_index: int
     checkpoint_dir: str
     results_dir: str
@@ -68,11 +71,12 @@ class DataWorkerConfig:
     is_capture_owner: bool
     num_replicas: int
     use_shared_text_encoder: bool = False
+    keep_text_encoder_on_gpu: Optional[bool] = False
 
 
 def data_worker_main(connection, profile_connection, config):
     """Entry point of one independent data-parallel GPU replica process."""
-    torch.set_num_threads(max(1, (os.cpu_count() or 4) // max(2, config.num_replicas * 2)))
+    configure_worker_threads(max(2, config.num_replicas * 2))
     try:
         set_role(config.role, capture_owner=config.is_capture_owner)
         worker = DataWorker(connection, profile_connection, config)
@@ -139,22 +143,16 @@ class DataWorker:
             self._profile_stop.close()
 
     def _load(self):
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
-            # Data replicas decode one clip sequentially per worker, so fixed-tile conv autotuning
-            # stays thread-safe and pays off across every temporal and spatial tile.
-            torch.backends.cudnn.benchmark = True
-        verification = verify_attention_backends(self.device)
-        if verification["verified"]:
-            logger.info(
-                f"Attention: {verification['kernel']} {verification['version']} for video "
-                f"self-attention on {verification['device']}, SDPA on every other path"
-            )
-        else:
-            logger.info(f"Attention: {verification['reason']}, SDPA on every path")
+        torch.cuda.set_device(self.device)
+        # Data replicas decode one clip sequentially per worker, so fixed-tile conv autotuning
+        # stays thread-safe and pays off across every temporal and spatial tile.
+        torch.backends.cudnn.benchmark = True
+        verify_and_log_attention(self.device)
         shared_text_encoder = None
         if self.config.use_shared_text_encoder:
-            message = self._receive_control(self.config.engine_config.startup_timeout_seconds)
+            message = receive_control(
+                self.connection, self.role, self.config.engine_config.startup_timeout_seconds
+            )
             if message.get("kind") != "shared_text_encoder":
                 raise RuntimeError(
                     f"{self.role} expected shared text encoder manifest, got {message.get('kind')!r}."
@@ -170,6 +168,7 @@ class DataWorker:
                 self.device,
                 self.dtype,
                 shared_text_encoder=shared_text_encoder,
+                keep_text_encoder_on_gpu=self.config.keep_text_encoder_on_gpu,
             )
         self.replica.warmup_compiled_blocks()
         release_device_memory(self.device)
@@ -192,7 +191,9 @@ class DataWorker:
             "memory": device_memory(self.device),
             "staged_peak_bytes": staged_peak_bytes,
         })
-        message = self._receive_control(self.config.engine_config.startup_timeout_seconds)
+        message = receive_control(
+            self.connection, self.role, self.config.engine_config.startup_timeout_seconds
+        )
         kind = message.get("kind")
         if kind == "shutdown":
             logger.info(f"The engine stopped {self.role} before it was started")
@@ -200,19 +201,10 @@ class DataWorker:
             return
         if kind != "start":
             raise RuntimeError(f"{self.role} expected the engine's start message, got {kind!r}.")
-        logger.info(f"Replica {self.role} is ready on {self.device}.")
-
-    def _receive_control(self, timeout):
-        deadline = time.monotonic() + timeout
-        while True:
-            if self.connection.poll(0.05):
-                return self.connection.recv()
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"The engine did not answer {self.role} within {timeout:.0f}s.")
+        logger.debug(f"Replica {self.role} is ready on {self.device}.")
 
     def _start_background(self):
-        if self.device.type == "cuda":
-            self.d2h_stream = torch.cuda.Stream(device=self.device, priority=0)
+        self.d2h_stream = torch.cuda.Stream(device=self.device, priority=0)
         self._copy_thread = threading.Thread(
             target=self._copy_loop, name=f"{self.role}-copy", daemon=True
         )
@@ -241,7 +233,10 @@ class DataWorker:
         if self._write_thread is not None:
             self._write_thread.join(timeout=self.config.engine_config.decode_shutdown_seconds)
             self._write_thread = None
-        self._drain_writes()
+        try:
+            self._drain_writes()
+        except (BrokenPipeError, EOFError):
+            pass
         self._pinned_pool.clear()
         if self.replica is not None and self.replica.text_encoder_stager is not None:
             self.replica.text_encoder_stager.close()
@@ -274,8 +269,7 @@ class DataWorker:
         The replica hands this thread the decode output as soon as the GPU work is queued, so it
         can admit the next request while the PCIe copy runs instead of waiting it out.
         """
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
+        torch.cuda.set_device(self.device)
         while True:
             job = self.copy_queue.get()
             if job is None:
@@ -290,17 +284,17 @@ class DataWorker:
                         ready_event=job.ready_event,
                     )
             except BaseException as error:
-                logger.exception(f"Request {job.request} failed while copying its output to host memory")
+                logger.exception(f"Request {job.request_id} failed while copying its output to host memory")
                 self.completed_jobs.put({
                     "kind": "write_failed",
                     "role": self.role,
-                    "request_id": job.request,
+                    "request_id": job.request_id,
                     "error": f"{type(error).__name__}: {error}",
                 })
                 self._main_wake.set()
             else:
                 self.write_queue.put(WriteJob(
-                    request=job.request,
+                    request_id=job.request_id,
                     output_name=job.output_name,
                     video_frames=video_frames,
                     audio_samples=audio_samples,
@@ -324,7 +318,7 @@ class DataWorker:
                 with span("write"):
                     files = write_media_files(
                         self.config.results_dir,
-                        job.request,
+                        job.request_id,
                         job.output_name,
                         job.video_frames,
                         job.audio_samples,
@@ -332,21 +326,21 @@ class DataWorker:
                         self.replica.vocoder.config.output_sampling_rate,
                     )
             except BaseException as error:
-                logger.exception(f"Request {job.request} failed while writing output files")
+                logger.exception(f"Request {job.request_id} failed while writing output files")
                 self.completed_jobs.put({
                     "kind": "write_failed",
                     "role": self.role,
-                    "request_id": job.request,
+                    "request_id": job.request_id,
                     "error": f"{type(error).__name__}: {error}",
                 })
                 self._main_wake.set()
             else:
                 elapsed = time.monotonic() - job.started
-                logger.debug(f"Request {job.request} decoded and wrote in {elapsed:.2f}s")
+                logger.debug(f"Request {job.request_id} wrote output files in {elapsed:.2f}s")
                 self.completed_jobs.put({
                     "kind": "completed",
                     "role": self.role,
-                    "request_id": job.request,
+                    "request_id": job.request_id,
                     **files,
                 })
                 self._main_wake.set()
@@ -367,9 +361,14 @@ class DataWorker:
             stall_timeout = self.config.engine_config.stall_timeout_seconds
             if stalled < stall_timeout:
                 continue
+            activity = (
+                f"on request {self._active_request_id}"
+                if self._active_request_id
+                else f"while draining {self._inflight_writes} background write(s)"
+            )
             logger.error(
                 f"Replica {self.role} made no progress for {stalled:.0f}s "
-                f"(timeout {stall_timeout:.0f}s) on request {self._active_request_id}; "
+                f"(timeout {stall_timeout:.0f}s) {activity}; "
                 f"dumping every thread's stack and exiting with code {STALL_EXIT_CODE}"
             )
             faulthandler.dump_traceback()
@@ -496,18 +495,17 @@ class DataWorker:
                     })
                 self.last_progress = time.monotonic()
 
-            if settings.higher_resolution:
+            self._check_cancelled()
+            self._drain_writes()
+            with span("refine/upsample"):
+                self.replica.begin_refinement(state)
+            self.last_progress = time.monotonic()
+            done = False
+            while not done:
                 self._check_cancelled()
                 self._drain_writes()
-                with span("refine/upsample"):
-                    self.replica.begin_refinement(state)
+                done = self.replica.run_step(state)
                 self.last_progress = time.monotonic()
-                done = False
-                while not done:
-                    self._check_cancelled()
-                    self._drain_writes()
-                    done = self.replica.run_step(state)
-                    self.last_progress = time.monotonic()
 
             self._check_cancelled()
             payload = self.replica.decode_payload(state)
@@ -519,12 +517,10 @@ class DataWorker:
             del payload
             payload = None
 
-            ready_event = None
-            if self.device.type == "cuda" and self.d2h_stream is not None:
-                ready_event = torch.cuda.Event()
-                ready_event.record(torch.cuda.current_stream(self.device))
-                video.record_stream(self.d2h_stream)
-                audio.record_stream(self.d2h_stream)
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(self.device))
+            video.record_stream(self.d2h_stream)
+            audio.record_stream(self.d2h_stream)
             self.last_progress = time.monotonic()
 
             while self._inflight_writes >= PINNED_POOL_LIMIT:
@@ -537,7 +533,7 @@ class DataWorker:
             self._inflight_writes += 1
             self._copy_idle.clear()
             self.copy_queue.put(_CopyJob(
-                request=request_id,
+                request_id=request_id,
                 output_name=settings.output_name,
                 video=video,
                 audio=audio,
@@ -569,7 +565,6 @@ class DataWorker:
             })
         except Exception as error:
             logger.exception(f"Request {request_id} failed on {self.role}: {type(error).__name__}: {error}")
-            error.__traceback__ = None
             state = None
             payload = None
             release_lane(0, request_id, close_capture=True)

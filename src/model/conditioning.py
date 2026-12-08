@@ -7,18 +7,7 @@ from src.model.transformer import FeedForward, LTX2Attention
 
 
 def per_layer_masked_mean_norm(text_hidden_states, sequence_lengths, device, padding_side="left", scale_factor=8, eps=1e-6):
-    """Normalize text hidden states while ignoring padding tokens.
-
-    Args:
-        text_hidden_states: Encoder states stacked as [batch, tokens, width, layers].
-        sequence_lengths: Number of real tokens per batch entry.
-        device: Device used for the position indices.
-        padding_side: Which end of the sequence holds the real tokens.
-        scale_factor: Multiplier applied to the normalized values.
-
-    Returns:
-        The normalized states with padding zeroed out.
-    """
+    """Normalize text hidden states while ignoring padding tokens."""
     batch_size, seq_len, hidden_dim, num_layers = text_hidden_states.shape
     original_dtype = text_hidden_states.dtype
     token_indices = torch.arange(seq_len, device=device).unsqueeze(0)
@@ -101,22 +90,14 @@ class ConnectorRotaryPosEmbed1d(nn.Module):
                 cos_freqs = torch.cat([cos_padding, cos_freqs], dim=-1)
                 sin_freqs = torch.cat([sin_padding, sin_freqs], dim=-1)
         elif self.rope_type == "split":
-            expected_freqs = self.dim // 2
-            current_freqs = freqs.shape[-1]
-            pad_size = expected_freqs - current_freqs
             cos_freq = freqs.cos()
             sin_freq = freqs.sin()
-            if pad_size != 0:
-                cos_padding = torch.ones_like(cos_freq[:, :, :pad_size])
-                sin_padding = torch.zeros_like(sin_freq[:, :, :pad_size])
-                cos_freq = torch.concatenate([cos_padding, cos_freq], axis=-1)
-                sin_freq = torch.concatenate([sin_padding, sin_freq], axis=-1)
             b = cos_freq.shape[0]
             t = cos_freq.shape[1]
             cos_freq = cos_freq.reshape(b, t, self.num_attention_heads, -1)
             sin_freq = sin_freq.reshape(b, t, self.num_attention_heads, -1)
-            cos_freqs = torch.swapaxes(cos_freq, 1, 2)
-            sin_freqs = torch.swapaxes(sin_freq, 1, 2)
+            cos_freqs = cos_freq.transpose(1, 2)
+            sin_freqs = sin_freq.transpose(1, 2)
         return cos_freqs, sin_freqs
 
 
@@ -132,7 +113,7 @@ class ConnectorBlock1d(nn.Module):
         apply_gated_attention=False,
     ):
         super().__init__()
-        self.norm1 = torch.nn.RMSNorm(dim, eps=eps, elementwise_affine=False)
+        self.norm1 = nn.RMSNorm(dim, eps=eps, elementwise_affine=False)
         self.attn1 = LTX2Attention(
             query_dim=dim,
             heads=num_attention_heads,
@@ -141,7 +122,7 @@ class ConnectorBlock1d(nn.Module):
             rope_type=rope_type,
             apply_gated_attention=apply_gated_attention,
         )
-        self.norm2 = torch.nn.RMSNorm(dim, eps=eps, elementwise_affine=False)
+        self.norm2 = nn.RMSNorm(dim, eps=eps, elementwise_affine=False)
         self.ff = FeedForward(dim, bias=True, activation_fn="gelu-approximate")
 
     def forward(self, hidden_states, attention_mask=None, rotary_emb=None):
@@ -180,7 +161,7 @@ class ConnectorTransformer1d(nn.Module):
         self.learnable_registers = None
         if num_learnable_registers is not None:
             init_registers = torch.rand(num_learnable_registers, self.inner_dim) * 2.0 - 1.0
-            self.learnable_registers = torch.nn.Parameter(init_registers)
+            self.learnable_registers = nn.Parameter(init_registers)
         self.rope = ConnectorRotaryPosEmbed1d(
             self.inner_dim,
             base_seq_len=rope_base_seq_len,
@@ -189,7 +170,7 @@ class ConnectorTransformer1d(nn.Module):
             rope_type=rope_type,
             num_attention_heads=num_attention_heads,
         )
-        self.transformer_blocks = torch.nn.ModuleList([
+        self.transformer_blocks = nn.ModuleList([
             ConnectorBlock1d(
                 dim=self.inner_dim,
                 num_attention_heads=num_attention_heads,
@@ -199,7 +180,7 @@ class ConnectorTransformer1d(nn.Module):
             )
             for _ in range(num_layers)
         ])
-        self.norm_out = torch.nn.RMSNorm(self.inner_dim, eps=eps, elementwise_affine=False)
+        self.norm_out = nn.RMSNorm(self.inner_dim, eps=eps, elementwise_affine=False)
 
     def forward(self, hidden_states, attention_mask=None, attn_mask_binarize_threshold=-9000.0):
         """Compress the text sequence and replace its padding slots with learned registers.
@@ -364,7 +345,6 @@ class DurationHead(nn.Module):
     """
     def __init__(self, config):
         super().__init__()
-        self.config = config
         self.video_input_proj = nn.Linear(config.video_cross_attention_dim, config.pooler_hidden_dim)
         self.video_modality_emb = nn.Parameter(torch.randn(config.pooler_hidden_dim) * 0.02)
         self.audio_input_proj = nn.Linear(config.audio_cross_attention_dim, config.pooler_hidden_dim)

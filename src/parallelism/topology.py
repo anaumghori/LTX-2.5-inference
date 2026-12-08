@@ -60,11 +60,12 @@ def _reject_pipeline_only_settings(engine_config):
 
 
 def plan_devices(engine_config):
-    """Resolve and validate CUDA devices for the explicitly chosen parallelism mode."""
     mode = validate_parallelism_mode(engine_config.parallelism_mode)
     available = torch.cuda.device_count()
     if mode == PARALLELISM_PIPELINE:
         if engine_config.devices is not None:
+            if engine_config.front_device is not None or engine_config.back_device is not None:
+                raise ValueError("devices cannot be combined with front_device or back_device.")
             devices = tuple(int(device) for device in engine_config.devices)
             if len(devices) != 2 or devices[0] == devices[1]:
                 raise ValueError(
@@ -105,8 +106,7 @@ def plan_devices(engine_config):
             lane_count=lane_count,
         )
 
-    if mode == PARALLELISM_DATA:
-        _reject_pipeline_only_settings(engine_config)
+    _reject_pipeline_only_settings(engine_config)
     if available < 1:
         raise RuntimeError(
             "Data parallelism needs at least one CUDA device, but this machine reports 0."
@@ -142,4 +142,5 @@ def request_allowance_bytes(model_config, engine_config):
         model_config.transformer.num_attention_heads
         * model_config.transformer.attention_head_dim
     )
+    # Rough per-request activation allowance: refined video tokens * hidden width * 4 bytes (fp32/grad headroom) * 2 streams.
     return int(grid.tokens * width * 4 * 2 * engine_config.lane_memory_multiple)

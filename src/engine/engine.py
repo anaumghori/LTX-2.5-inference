@@ -1,7 +1,7 @@
 import copy
 from pathlib import Path
 
-from src.config import PARALLELISM_PIPELINE
+from src.config import DEFAULT_RESULTS_DIR, PARALLELISM_PIPELINE
 from src.engine.coordinator import DataCoordinator, PipelineCoordinator
 from src.logging_utils import get_logger
 from src.model.weights import load_model_configs
@@ -11,27 +11,25 @@ logger = get_logger(__name__)
 
 
 class Engine:
-    """User-facing inference engine supporting explicit pipeline or data parallelism."""
+    """User-facing inference engine supporting data (default) or pipeline parallelism."""
 
     def __init__(self, engine_config):
         if engine_config is None:
-            raise ValueError(
-                "Engine requires an EngineConfig with parallelism_mode explicitly set to 'pipeline' or 'data'."
-            )
+            raise ValueError("Engine requires an EngineConfig.")
         self.engine_config = copy.deepcopy(engine_config)
+        precision = self.engine_config.resolved_precision
         self.device_plan = plan_devices(self.engine_config)
         self.parallelism_mode = self.device_plan.mode
         if self.parallelism_mode == PARALLELISM_PIPELINE:
             # The plan resolves an unset lane count; every worker reads it from the engine config.
             self.engine_config.lane_count = self.device_plan.lane_count
-        self.results_dir = Path(
-            self.engine_config.results_dir or Path(__file__).resolve().parents[2] / "results"
-        )
+        self.results_dir = Path(self.engine_config.results_dir or DEFAULT_RESULTS_DIR)
         self.model_config, self.checkpoint_dir = load_model_configs(
             engine_config=self.engine_config,
             checkpoint_dir=self.engine_config.checkpoint_dir or None,
         )
         logger.info(f"Checkpoint: {self.checkpoint_dir}")
+        logger.info(f"Precision: {precision}")
         logger.info(f"Parallelism strategy: {self.device_plan.describe()}")
         coordinator_cls = (
             PipelineCoordinator

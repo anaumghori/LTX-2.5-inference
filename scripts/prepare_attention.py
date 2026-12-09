@@ -1,10 +1,9 @@
 """
 Prepare SageAttention on the machine that will actually run the engine.
 
-SageAttention is the fast attention kernel the engine uses for stage-2 video
-self-attention. It is a compiled CUDA extension and the binary has to match 
-the torch version, the CUDA toolkit and the GPU it will run on. This script 
-creates and installs that binary, but only when it is needed.
+SageAttention is the fast attention kernel the engine uses for video self-attention. It is a compiled CUDA 
+extension and the binary has to match  the torch version, the CUDA toolkit and the GPU it will run on. 
+This script creates and installs that binary, but only when it is needed.
 
 What it does when you run it:
 
@@ -84,7 +83,7 @@ def main(argv=None):
         print(f"{SAGE_MODULE} {installed} is already installed; skipping the build")
         _import_check()
     else:
-        wheel, _ = _cached_wheel(identity)
+        wheel = _cached_wheel(identity)
         if wheel is not None and not args.force:
             print(f"installing the cached {wheel.name} from {WHEEL_DIR}")
             _install(wheel)
@@ -155,8 +154,7 @@ def _build(identity):
             "build_seconds": round(time.perf_counter() - started, 1),
             "build_commands": list(_COMMANDS),
         }
-        destination = _publish(built, manifest)
-    return destination, manifest
+        _publish(built, manifest)
 
 
 def _probe_build_environment():
@@ -171,6 +169,8 @@ def _probe_build_environment():
             missing.append("nvcc from a CUDA toolkit (set CUDA_HOME or put it on PATH)")
         else:
             cuda_home = Path(located).resolve().parent.parent
+    if shutil.which("gcc") is None:
+        missing.append("gcc as the C host compiler (install build-essential)")
     if shutil.which("g++") is None:
         missing.append("g++ as nvcc's host compiler (install build-essential)")
     if shutil.which("git") is None:
@@ -307,14 +307,12 @@ def _publish(wheel, manifest):
     # Written after the copy so the manifest never names a wheel that failed to arrive.
     (WHEEL_DIR / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2))
     print(f"cached {destination.name} ({manifest['bytes']} bytes) and {MANIFEST_NAME}")
-    return destination
 
 
 def _cached_wheel(identity):
-    """The cached wheel and manifest, when both still describe this environment."""
     manifest = read_manifest()
     if manifest is None:
-        return None, None
+        return None
     built = manifest.get("environment", {})
     differences = {
         key: {"built_against": built.get(key), "running": value}
@@ -323,12 +321,12 @@ def _cached_wheel(identity):
     }
     if differences:
         print(f"the cached wheel does not match this environment: {json.dumps(differences)}")
-        return None, None
+        return None
     wheel = WHEEL_DIR / manifest.get("wheel", "")
     if not wheel.is_file():
         print(f"the manifest names {wheel.name}, which is not in {WHEEL_DIR}")
-        return None, None
-    return wheel, manifest
+        return None
+    return wheel
 
 
 def _installed_version():

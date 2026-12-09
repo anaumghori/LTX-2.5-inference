@@ -19,6 +19,7 @@ from src.engine.worker_utils import (
     configure_worker_threads,
     receive_control,
     verify_and_log_attention,
+    worker_runtime_env,
 )
 from src.logging_utils import get_logger
 from src.model.common import default_float_dtype
@@ -57,6 +58,8 @@ class _CopyJob:
     video: object
     audio: object
     ready_event: object = None
+    timings: object = None
+    decode_started: float = 0.0
 
 
 @dataclasses.dataclass
@@ -190,6 +193,7 @@ class DataWorker:
             "device": str(self.device),
             "memory": device_memory(self.device),
             "staged_peak_bytes": staged_peak_bytes,
+            "runtime_env": worker_runtime_env(),
         })
         message = receive_control(
             self.connection, self.role, self.config.engine_config.startup_timeout_seconds
@@ -267,7 +271,7 @@ class DataWorker:
     def _copy_loop(self):
         """Move decoded tensors into pinned host memory beside the request path.
         The replica hands this thread the decode output as soon as the GPU work is queued, so it
-        can admit the next request while the PCIe copy runs instead of waiting it out.
+        can admit the next request.
         """
         torch.cuda.set_device(self.device)
         while True:
@@ -276,6 +280,7 @@ class DataWorker:
                 return
             try:
                 with span("d2h copy"):
+                    t_copy_start = time.monotonic()
                     video_frames, audio_samples, video_buf, audio_buf = copy_decoded_to_host(
                         job.video,
                         job.audio,
@@ -283,6 +288,7 @@ class DataWorker:
                         self._pinned_pool,
                         ready_event=job.ready_event,
                     )
+                    t_copy_end = time.monotonic()
             except BaseException as error:
                 logger.exception(f"Request {job.request_id} failed while copying its output to host memory")
                 self.completed_jobs.put({
@@ -293,6 +299,9 @@ class DataWorker:
                 })
                 self._main_wake.set()
             else:
+                if job.timings is not None:
+                    job.timings["d2h_copy_s"] = round(t_copy_end - t_copy_start, 4)
+                    job.timings["decode_plus_d2h_s"] = round(t_copy_end - job.decode_started, 4)
                 self.write_queue.put(WriteJob(
                     request_id=job.request_id,
                     output_name=job.output_name,
@@ -301,6 +310,7 @@ class DataWorker:
                     started=time.monotonic(),
                     video_buffer=video_buf,
                     audio_buffer=audio_buf,
+                    timings=job.timings,
                 ))
             finally:
                 job.video = None
@@ -316,6 +326,7 @@ class DataWorker:
                 return
             try:
                 with span("write"):
+                    t_write_start = time.monotonic()
                     output = write_video_file(
                         self.config.results_dir,
                         job.request_id,
@@ -325,6 +336,7 @@ class DataWorker:
                         self.config.engine_config.frame_rate,
                         self.replica.vocoder.config.output_sampling_rate,
                     )
+                    t_write_end = time.monotonic()
             except BaseException as error:
                 logger.exception(f"Request {job.request_id} failed while writing output video")
                 self.completed_jobs.put({
@@ -335,12 +347,15 @@ class DataWorker:
                 })
                 self._main_wake.set()
             else:
-                elapsed = time.monotonic() - job.started
+                elapsed = t_write_end - job.started
+                if job.timings is not None:
+                    job.timings["mux_write_s"] = round(t_write_end - t_write_start, 4)
                 logger.debug(f"Request {job.request_id} wrote output video in {elapsed:.2f}s")
                 self.completed_jobs.put({
                     "kind": "completed",
                     "role": self.role,
                     "request_id": job.request_id,
+                    "timings": job.timings,
                     **output,
                 })
                 self._main_wake.set()
@@ -457,8 +472,10 @@ class DataWorker:
                 else:
                     begin_image_encoding(request_id)
             try:
+                t_prepare_start = time.monotonic()
                 with span("prepare"):
                     state = self.replica.prepare(request_id, settings)
+                prepare_s = round(time.monotonic() - t_prepare_start, 4)
             finally:
                 if settings.image_path:
                     if remote_image_capture:
@@ -471,6 +488,7 @@ class DataWorker:
                         end_image_encoding(request_id)
             self.last_progress = time.monotonic()
 
+            t_s1_start = time.monotonic()
             done = False
             while not done:
                 self._check_cancelled()
@@ -494,9 +512,11 @@ class DataWorker:
                         "step": step,
                     })
                 self.last_progress = time.monotonic()
+            stage1_denoise_s = round(time.monotonic() - t_s1_start, 4)
 
             self._check_cancelled()
             self._drain_writes()
+            t_s2_start = time.monotonic()
             with span("refine/upsample"):
                 self.replica.begin_refinement(state)
             self.last_progress = time.monotonic()
@@ -506,14 +526,30 @@ class DataWorker:
                 self._drain_writes()
                 done = self.replica.run_step(state)
                 self.last_progress = time.monotonic()
+            stage2_refine_s = round(time.monotonic() - t_s2_start, 4)
+
+            timings = {
+                "worker_role": self.role,
+                "device": str(self.device),
+                "prepare_s": prepare_s,
+                "stage1_denoise_s": stage1_denoise_s,
+                "stage2_refine_s": stage2_refine_s,
+                "denoise_total_s": round(stage1_denoise_s + stage2_refine_s, 4),
+                "stage1_steps": state.stage1_total_steps,
+                "residual_cache_reused_steps": state.stage1_reused_steps,
+                "positive_prompt_cache_hit": state.positive_prompt_cache_hit,
+                "negative_prompt_cache_hit": state.negative_prompt_cache_hit,
+            }
 
             self._check_cancelled()
             payload = self.replica.decode_payload(state)
             del state
             state = None
 
+            t_decode_start = time.monotonic()
             with span("decode"):
                 video, audio = self.replica.decode(payload)
+            timings["decode_submit_s"] = round(time.monotonic() - t_decode_start, 4)
             del payload
             payload = None
 
@@ -538,6 +574,8 @@ class DataWorker:
                 video=video,
                 audio=audio,
                 ready_event=ready_event,
+                timings=timings,
+                decode_started=t_decode_start,
             ))
             del video, audio
             release_lane(0, request_id, close_capture=False)

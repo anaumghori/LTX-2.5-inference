@@ -1,6 +1,6 @@
 import collections
 from concurrent.futures import Future, InvalidStateError
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import multiprocessing
 import multiprocessing.connection
 import os
@@ -36,6 +36,8 @@ class _RequestRecord:
     request_id: int
     future: Future
     started: float
+    submitted: float = 0.0
+    timings: dict = field(default_factory=dict)
 
 
 class _PipelineLane:
@@ -85,6 +87,7 @@ class _BaseCoordinator:
         self._connections = {}
         self._processes = {}
         self._memory_reports = {}
+        self._worker_runtime_env = {}
         self._control = None
 
     @staticmethod
@@ -243,11 +246,24 @@ class _BaseCoordinator:
             raise RuntimeError(f"{error_header}: " + "; ".join(shortfall) + f". {error_footer}")
 
     def _publish_result(self, record, event):
+        finished = time.monotonic()
+        event_timings = event.get("timings")
+        if event_timings:
+            record.timings.update(event_timings)
+        if record.submitted > 0.0:
+            record.timings["submitted_monotonic_s"] = record.submitted
+            record.timings["queue_wait_s"] = round(max(0.0, record.started - record.submitted), 4)
+        else:
+            record.timings["queue_wait_s"] = 0.0
+        record.timings["started_monotonic_s"] = record.started
+        record.timings["finished_monotonic_s"] = finished
+        record.timings["execution_s"] = round(max(0.0, finished - record.started), 4)
         result = GenerationResult(
             request_id=record.request_id,
             video_path=Path(event["video"]),
             frames=int(event["frames"]),
             duration_seconds=float(event["duration_seconds"]),
+            timings=dict(record.timings) if record.timings else None,
         )
         if record.future.cancelled():
             self._unlink_video_file(result.video_path)
@@ -264,7 +280,7 @@ class _BaseCoordinator:
             self._completed += 1
             logger.info(
                 f"Request {record.request_id} finished in "
-                f"{time.monotonic() - record.started:.1f}s: {result.video_path.name} "
+                f"{finished - record.started:.1f}s: {result.video_path.name} "
                 f"({result.frames} frames, {result.duration_seconds:.2f}s)"
             )
 
@@ -335,6 +351,7 @@ class PipelineCoordinator(_BaseCoordinator):
         self._decoding = {}
         self._early_decode_events = {}
         self._staged_peak_bytes = {}
+        self._transfer_stats = {}
         self._start_workers()
         try:
             self._handshake()
@@ -424,6 +441,8 @@ class PipelineCoordinator(_BaseCoordinator):
                 )
             if message.get("memory") is not None:
                 self._memory_reports[role] = message["memory"]
+            if message.get("runtime_env") is not None:
+                self._worker_runtime_env[role] = message["runtime_env"]
             self._staged_peak_bytes[role] = int(message.get("staged_peak_bytes") or 0)
         self._check_lane_budget()
         for role in ("front", "back"):
@@ -521,6 +540,17 @@ class PipelineCoordinator(_BaseCoordinator):
             return
         if kind == "prepared":
             if role == "front":
+                if lane.record is not None:
+                    if "prepare_s" in event:
+                        lane.record.timings["front_prepare_s"] = event["prepare_s"]
+                        lane.record.timings["prepare_s"] = event["prepare_s"]
+                    for key in (
+                        "stage1_steps",
+                        "positive_prompt_cache_hit",
+                        "negative_prompt_cache_hit",
+                    ):
+                        if key in event:
+                            lane.record.timings[key] = event[key]
                 if event.get("duration_seconds") is not None:
                     lane.duration_seconds = float(event["duration_seconds"])
                 self._send("back", {
@@ -530,6 +560,12 @@ class PipelineCoordinator(_BaseCoordinator):
                     "num_frames": event["num_frames"],
                 })
             else:
+                if lane.record is not None and "prepare_s" in event:
+                    back_prepare_s = event["prepare_s"]
+                    lane.record.timings["back_prepare_s"] = back_prepare_s
+                    lane.record.timings["prepare_s"] = round(
+                        lane.record.timings.get("front_prepare_s", 0.0) + back_prepare_s, 4
+                    )
                 self._send("front", {
                     "kind": "begin",
                     "request_id": event["request_id"],
@@ -538,6 +574,8 @@ class PipelineCoordinator(_BaseCoordinator):
             return
         if kind == "denoised":
             decoder = event.get("decoder", "back")
+            if event.get("transfer_stats") is not None:
+                self._transfer_stats["back"] = event["transfer_stats"]
             early = self._early_decode_events.pop(event["request_id"], None)
             if lane.cancel_requested:
                 if early is not None:
@@ -549,6 +587,9 @@ class PipelineCoordinator(_BaseCoordinator):
                 return
             record = lane.record
             if record is not None:
+                if event.get("timings"):
+                    record.timings.update(event["timings"])
+                record.timings["decoder"] = decoder
                 self._decoding[record.request_id] = record
                 lane.record = None
             lane.back_released = True
@@ -564,6 +605,14 @@ class PipelineCoordinator(_BaseCoordinator):
             return
         if kind == "released":
             if role == "front":
+                if event.get("transfer_stats") is not None:
+                    self._transfer_stats["front"] = event["transfer_stats"]
+                if event.get("residual_cache_reused_steps") is not None:
+                    target_record = lane.record or self._decoding.get(event.get("request_id"))
+                    if target_record is not None:
+                        target_record.timings["residual_cache_reused_steps"] = event[
+                            "residual_cache_reused_steps"
+                        ]
                 lane.front_released = True
             else:
                 lane.back_released = True
@@ -604,7 +653,7 @@ class PipelineCoordinator(_BaseCoordinator):
                 self._prune_cancelled_submissions_locked()
                 if not self._submissions:
                     return
-                request, future, _ = self._pop_next_submission()
+                request, future, submitted = self._pop_next_submission()
                 self._submission_cond.notify()
             if future.cancelled():
                 continue
@@ -615,6 +664,8 @@ class PipelineCoordinator(_BaseCoordinator):
                 request_id=request_id,
                 future=future,
                 started=time.monotonic(),
+                submitted=submitted,
+                timings={"lane_index": lane.index},
             )
             lane.request_id = request_id
             lane.duration_seconds = (
@@ -881,6 +932,8 @@ class DataCoordinator(_BaseCoordinator):
                 )
             if message.get("memory") is not None:
                 self._memory_reports[slot.role] = message["memory"]
+            if message.get("runtime_env") is not None:
+                self._worker_runtime_env[slot.role] = message["runtime_env"]
             self._staged_peak_bytes[slot.role] = int(message.get("staged_peak_bytes", 0))
         self._check_replica_budgets()
         for slot in self._slots:
@@ -1088,7 +1141,7 @@ class DataCoordinator(_BaseCoordinator):
                 self._prune_cancelled_submissions_locked()
                 if not self._submissions:
                     return
-                request, future, _ = self._pop_next_submission()
+                request, future, submitted = self._pop_next_submission()
                 self._submission_cond.notify()
             if future.cancelled():
                 continue
@@ -1100,6 +1153,7 @@ class DataCoordinator(_BaseCoordinator):
                 request_id=request_id,
                 future=future,
                 started=time.monotonic(),
+                submitted=submitted,
             )
             slot.request_id = request_id
             slot.busy = True

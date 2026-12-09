@@ -27,6 +27,10 @@ class FrontLane(ExecutionState):
     stage2_attention_mask: Optional[torch.Tensor]
     keyframes_mask: torch.Tensor
     conditioning_sent: set
+    positive_prompt_cache_hit: bool = False
+    negative_prompt_cache_hit: bool = False
+    stage1_reused_steps: int = 0
+    stage1_total_steps: int = 0
 
 
 class FrontHalf(ExecutionRuntime):
@@ -102,6 +106,7 @@ class FrontHalf(ExecutionRuntime):
                 lane_index=lane_index,
                 decision_pass="cfg",
             )
+        timesteps = stage_one_timesteps(self.model_config.scheduler, settings, device)
         return FrontLane(
             request_id=request_id,
             lane=lane_index,
@@ -122,7 +127,7 @@ class FrontHalf(ExecutionRuntime):
             stage2_attention_mask=prompts.stage2_mask,
             latents=latents,
             audio_latents=audio_latents,
-            timesteps=stage_one_timesteps(self.model_config.scheduler, settings, device),
+            timesteps=timesteps,
             step_index=0,
             keyframes_mask=self._keyframes_mask(video_grid),
             rotary_emb=self._rotary(video_grid, audio_grid),
@@ -131,6 +136,9 @@ class FrontHalf(ExecutionRuntime):
             conditioning_sent=set(),
             video_grid=video_grid,
             audio_grid=audio_grid,
+            positive_prompt_cache_hit=prompts.positive_cache_hit,
+            negative_prompt_cache_hit=prompts.negative_cache_hit,
+            stage1_total_steps=len(timesteps),
         )
 
     def adopt_reference_tokens(self, lane, tokens):
@@ -186,6 +194,8 @@ class FrontHalf(ExecutionRuntime):
         self._pop_plan(lane, plan)
         if plan.cached:
             lane.step_reuse = reuse
+            if lane.stage == 0 and reuse:
+                lane.stage1_reused_steps += 1
         if plan.name == "cfg" and lane.step_reuse:
             lane.queue.clear()
 

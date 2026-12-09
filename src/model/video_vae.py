@@ -534,7 +534,7 @@ class VideoEncoder3d(nn.Module):
     def forward(self, hidden_states, causal=None):
         p = self.patch_size
         p_t = self.patch_size_t
-        batch_size, _, num_frames, height, width = hidden_states.shape
+        batch_size, num_channels, num_frames, height, width = hidden_states.shape
         post_patch_num_frames = num_frames // p_t
         post_patch_height = height // p
         post_patch_width = width // p

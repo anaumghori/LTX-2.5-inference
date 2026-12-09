@@ -36,6 +36,7 @@ from src.engine.worker_utils import (
     configure_worker_threads,
     receive_control,
     verify_and_log_attention,
+    worker_runtime_env,
 )
 from src.logging_utils import get_logger
 from src.model.common import default_float_dtype
@@ -120,6 +121,8 @@ class _Lane:
         self.abort_sent = False
         self.abort_deadline = 0.0
         self.wait_since = 0.0
+        self.denoise_started = 0.0
+        self.stage1_finished = 0.0
         self.inbox = collections.deque()
         self.sends = collections.deque()
 
@@ -133,6 +136,8 @@ class _Lane:
         self.abort_sent = False
         self.abort_deadline = 0.0
         self.wait_since = 0.0
+        self.denoise_started = 0.0
+        self.stage1_finished = 0.0
         for transfer in self.inbox:
             transfer.release()
         self.inbox.clear()
@@ -301,6 +306,7 @@ class _Worker:
                     self._main_gpu_idle_event = None
                 stream = self.decode_stream
                 video_buf = None
+                t_decode_start = time.monotonic()
                 try:
                     with torch.cuda.stream(stream):
                         # Both waits belong to the decode stream: the denoise stream produced the
@@ -327,6 +333,7 @@ class _Worker:
                             self._pinned_pool,
                         )
                         del audio
+                    t_decode_end = time.monotonic()
                 except BaseException as error:
                     self._pinned_pool.release_video(video_buf)
                     job.payload = None
@@ -339,6 +346,12 @@ class _Worker:
                     })
                     self._main_wake.set()
                 else:
+                    decode_timings = {
+                        "decoder_role": self.role,
+                        "decoder_device": str(self.device),
+                        "decode_queue_wait_s": round(t_decode_start - job.started, 4),
+                        "decode_plus_d2h_s": round(t_decode_end - t_decode_start, 4),
+                    }
                     self.write_queue.put(WriteJob(
                         request_id=job.request_id,
                         output_name=job.output_name,
@@ -347,6 +360,7 @@ class _Worker:
                         started=job.started,
                         video_buffer=video_buf,
                         audio_buffer=audio_buf,
+                        timings=decode_timings,
                     ))
                 finally:
                     with self._decode_cond:
@@ -367,6 +381,7 @@ class _Worker:
                 return
             try:
                 with span("write"):
+                    t_write_start = time.monotonic()
                     output = write_video_file(
                         self.config.results_dir,
                         job.request_id,
@@ -376,6 +391,7 @@ class _Worker:
                         self.config.engine_config.frame_rate,
                         self.runtime.vocoder.config.output_sampling_rate,
                     )
+                    t_write_end = time.monotonic()
             except BaseException as error:
                 logger.exception(f"Request {job.request_id} failed while writing output video")
                 self.completed_jobs.put({
@@ -386,12 +402,15 @@ class _Worker:
                 })
                 self._main_wake.set()
             else:
-                elapsed = time.monotonic() - job.started
+                elapsed = t_write_end - job.started
+                if job.timings is not None:
+                    job.timings["mux_write_s"] = round(t_write_end - t_write_start, 4)
                 logger.debug(f"Request {job.request_id} decoded and wrote in {elapsed:.2f}s on {self.role}")
                 self.completed_jobs.put({
                     "kind": "completed",
                     "role": self.role,
                     "request_id": job.request_id,
+                    "timings": job.timings,
                     **output,
                 })
                 self._main_wake.set()
@@ -582,6 +601,7 @@ class _Worker:
             "split": dataclasses.asdict(self.config.split),
             "memory": device_memory(self.device),
             "staged_peak_bytes": self._staged_peak_bytes(),
+            "runtime_env": worker_runtime_env(),
         })
         message = receive_control(
             self.connection, self.role, self.config.engine_config.startup_timeout_seconds
@@ -864,12 +884,17 @@ class _Worker:
         if lane.request_id:
             end_image_encoding(lane.request_id)
             if notify:
-                self._send({
+                payload = {
                     "kind": "released",
                     "role": self.role,
                     "request_id": lane.request_id,
                     "lane": lane.index,
-                })
+                }
+                if self.role == "front":
+                    payload["transfer_stats"] = self._transfer_stats()
+                    if lane.half is not None:
+                        payload["residual_cache_reused_steps"] = lane.half.stage1_reused_steps
+                self._send(payload)
             self.retired = (self.retired + [lane.request_id])[-self._max_retired :]
             logger.debug(f"Request {lane.request_id} released the {self.role} lane {lane.index}")
             release_lane(lane.index, lane.request_id, close_capture=close_capture)
@@ -970,7 +995,9 @@ class FrontWorker(_Worker):
         raise RuntimeError(f"The front lane {lane.index} entered an unknown state {lane.state!r}.")
 
     def _prepare(self, lane):
+        t_prepare_start = time.monotonic()
         lane.half = self.front.prepare(lane.request_id, lane.index, lane.settings)
+        prepare_s = round(time.monotonic() - t_prepare_start, 4)
         if lane.settings.image_path:
             begin_image_encoding(lane.request_id)
         self._send({
@@ -980,6 +1007,10 @@ class FrontWorker(_Worker):
             "lane": lane.index,
             "num_frames": lane.half.video_grid.num_frames,
             "duration_seconds": lane.half.settings.duration_seconds,
+            "prepare_s": prepare_s,
+            "stage1_steps": lane.half.stage1_total_steps,
+            "positive_prompt_cache_hit": lane.half.positive_prompt_cache_hit,
+            "negative_prompt_cache_hit": lane.half.negative_prompt_cache_hit,
         })
         logger.debug(
             f"Request {lane.request_id}: {lane.half.video_grid.num_frames} frames, "
@@ -1185,14 +1216,17 @@ class BackWorker(_Worker):
         raise RuntimeError(f"The back lane {lane.index} entered an unknown state {lane.state!r}.")
 
     def _prepare(self, lane):
+        t_prepare_start = time.monotonic()
         lane.half, ref_tokens = self.back.prepare(
             lane.request_id, lane.index, lane.settings, lane.num_frames
         )
+        prepare_s = round(time.monotonic() - t_prepare_start, 4)
         self._send({
             "kind": "prepared",
             "role": self.role,
             "request_id": lane.request_id,
             "lane": lane.index,
+            "prepare_s": prepare_s,
         })
         if ref_tokens is not None:
             self._send_message(lane, KIND_REF_TOKENS, [ref_tokens], stage=0, step=0)
@@ -1238,6 +1272,7 @@ class BackWorker(_Worker):
             self.back.begin_step(lane.half)
             return True
         if lane.half.stage == 0:
+            lane.stage1_finished = time.monotonic()
             with span("refine/upsample"):
                 video, audio = self.back.begin_refinement(lane.half)
             self._send_message(
@@ -1248,6 +1283,13 @@ class BackWorker(_Worker):
                 step=0,
             )
             return True
+        now = time.monotonic()
+        denoise_timings = {}
+        if lane.denoise_started > 0.0:
+            denoise_timings["denoise_total_s"] = round(now - lane.denoise_started, 4)
+            if lane.stage1_finished > 0.0:
+                denoise_timings["stage1_denoise_s"] = round(lane.stage1_finished - lane.denoise_started, 4)
+                denoise_timings["stage2_refine_s"] = round(now - lane.stage1_finished, 4)
         payload = self.back.decode_payload(lane.half)
         decoder = self._choose_decoder()
         if decoder == "front":
@@ -1266,6 +1308,8 @@ class BackWorker(_Worker):
             "request_id": lane.request_id,
             "lane": lane.index,
             "decoder": decoder,
+            "timings": denoise_timings,
+            "transfer_stats": self._transfer_stats(),
         })
         self._release(lane, notify=False, close_capture=False)
         return True
@@ -1287,6 +1331,7 @@ class BackWorker(_Worker):
                 release_device_memory(self.device)
                 return
             if lane.state == "starting" and header.kind == KIND_STATE:
+                lane.denoise_started = time.monotonic()
                 self.back.adopt_state(lane.half, tensors[0], tensors[1])
                 lane.state = "running"
                 return

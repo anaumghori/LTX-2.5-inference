@@ -34,6 +34,10 @@ class ReplicaState(ExecutionState):
     refined_ref_tokens: Optional[torch.Tensor]
     text_guidance: bool = False
     cached_guidance_deltas: dict = dataclasses.field(default_factory=dict)
+    positive_prompt_cache_hit: bool = False
+    negative_prompt_cache_hit: bool = False
+    stage1_reused_steps: int = 0
+    stage1_total_steps: int = 0
 
 
 class DataReplica(ExecutionRuntime):
@@ -157,6 +161,9 @@ class DataReplica(ExecutionRuntime):
             video_grid=video_grid,
             audio_grid=audio_grid,
             text_guidance=uses_text_guidance(settings),
+            positive_prompt_cache_hit=prompts.positive_cache_hit,
+            negative_prompt_cache_hit=prompts.negative_cache_hit,
+            stage1_total_steps=len(timesteps),
         )
 
     def _execute_pass(self, state, plan, *, captured=None, cfg_conditioning=None):
@@ -223,6 +230,8 @@ class DataReplica(ExecutionRuntime):
                 state, cfg_plan, captured=captured
             )
         state.step_reuse = reuse if cfg_plan.cached else False
+        if state.stage == 0 and state.step_reuse:
+            state.stage1_reused_steps += 1
         logger.debug(
             f"Request {state.request_id} stage {state.stage + 1} step {state.step_index}: "
             f"reuse={state.step_reuse}"

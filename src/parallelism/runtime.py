@@ -73,6 +73,8 @@ class PreparedPrompts:
     stage2_audio: Optional[torch.Tensor]
     stage2_mask: Optional[torch.Tensor]
     duration_seconds: float
+    positive_cache_hit: bool = False
+    negative_cache_hit: bool = False
 
 
 class ExecutionRuntime:
@@ -605,6 +607,8 @@ class ExecutionRuntime:
             stage2_audio=s2_audio,
             stage2_mask=s2_mask,
             duration_seconds=requested,
+            positive_cache_hit=(pos_cached is not None),
+            negative_cache_hit=(neg_cached is not None),
         )
 
     @torch.no_grad()

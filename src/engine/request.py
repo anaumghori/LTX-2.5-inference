@@ -18,3 +18,4 @@ class GenerationResult:
     video_path: Path
     frames: int
     duration_seconds: float
+    timings: Optional[dict] = None

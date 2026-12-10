@@ -215,7 +215,6 @@ class FrontHalf(ExecutionRuntime):
     @torch.no_grad()
     def transition(self, lane):
         """Turn a finished coarse stage into the refinement stage."""
-        end_step(lane.lane)
         if lane.cache is not None:
             lane.cache.reset(f"end of stage {lane.stage + 1}")
         settings = lane.settings
@@ -242,6 +241,7 @@ class FrontHalf(ExecutionRuntime):
     def adopt_refined_state(self, lane, video, audio):
         """Take the refinement stage's starting latents from the second GPU."""
         self._adopt_latents(lane, video, audio, "refinement")
+        end_step(lane.lane)
         self.begin_step(lane)
 
     def decode_video(self, payload):

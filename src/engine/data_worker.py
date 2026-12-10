@@ -247,6 +247,7 @@ class DataWorker:
 
     def _profile_loop(self):
         """Process capture boundary notifications from sibling replicas with minimal latency."""
+        torch.cuda.set_device(self.device)
         while not self._profile_stop_flag.is_set():
             multiprocessing.connection.wait([self.profile_connection, self._profile_stop.read_fd])
             if self._profile_stop_flag.is_set():
@@ -547,8 +548,7 @@ class DataWorker:
             state = None
 
             t_decode_start = time.monotonic()
-            with span("decode"):
-                video, audio = self.replica.decode(payload)
+            video, audio = self.replica.decode(payload)
             timings["decode_submit_s"] = round(time.monotonic() - t_decode_start, 4)
             del payload
             payload = None

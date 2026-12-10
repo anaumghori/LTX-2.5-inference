@@ -25,7 +25,7 @@ from src.model.pipeline import (
 from src.model.scheduler import FlowMatchEulerScheduler
 from src.model.transformer import PassConditioning
 from src.parallelism.plan import has_guidance_passes, stage2_settings, step_passes, uses_text_guidance
-from src.profiling import begin_step
+from src.profiling import begin_step, span
 
 logger = get_logger(__name__)
 
@@ -616,24 +616,25 @@ class ExecutionRuntime:
         """Encode the reference image once for stage 1 and stage 2."""
         if vae.encoder is None:
             raise RuntimeError("VideoVAE encoder is not loaded on this device.")
-        patch_size = self.geometry.transformer_patch_size
-        patch_size_t = self.geometry.transformer_patch_size_t
-        enc_dtype = next(vae.encoder.parameters()).dtype
+        with span("encode reference image"):
+            patch_size = self.geometry.transformer_patch_size
+            patch_size_t = self.geometry.transformer_patch_size_t
+            enc_dtype = next(vae.encoder.parameters()).dtype
 
-        def encode_size(target_h, target_w):
-            pixel_tensor = preprocess_reference_image(image_path, target_h, target_w, self.device, enc_dtype)
-            with _cudnn_deterministic_lock:
-                encoded = vae.encode(pixel_tensor)
-            del pixel_tensor
-            latents = DiagonalGaussian(encoded.float()).mode()
-            del encoded
-            normalized = normalize_video_latents(
-                latents, vae.latents_mean, vae.latents_std, vae.config.scaling_factor
-            )
-            del latents
-            return pack_video_latents(normalized[:, :, :1], patch_size, patch_size_t).squeeze(0)
+            def encode_size(target_h, target_w):
+                pixel_tensor = preprocess_reference_image(image_path, target_h, target_w, self.device, enc_dtype)
+                with _cudnn_deterministic_lock:
+                    encoded = vae.encode(pixel_tensor)
+                del pixel_tensor
+                latents = DiagonalGaussian(encoded.float()).mode()
+                del encoded
+                normalized = normalize_video_latents(
+                    latents, vae.latents_mean, vae.latents_std, vae.config.scaling_factor
+                )
+                del latents
+                return pack_video_latents(normalized[:, :, :1], patch_size, patch_size_t).squeeze(0)
 
-        return encode_size(height, width), encode_size(height * 2, width * 2)
+            return encode_size(height, width), encode_size(height * 2, width * 2)
 
     @torch.no_grad()
     def upsample_and_renoise(
@@ -697,49 +698,51 @@ class ExecutionRuntime:
     @torch.no_grad()
     def decode_video_latents(self, vae, payload):
         """Decode finished video latents into a GPU video tensor."""
-        final = payload.video_grid
-        latents = unpack_video_latents(
-            payload.latents,
-            final.latent_frames,
-            final.latent_height,
-            final.latent_width,
-            self.geometry.transformer_patch_size,
-            self.geometry.transformer_patch_size_t,
-        )
-        latents = denormalize_video_latents(
-            latents, vae.latents_mean, vae.latents_std, vae.config.scaling_factor
-        )
-        generator = torch.Generator(device=self.device).manual_seed(payload.seed)
-        vae_dtype = next(vae.parameters()).dtype
-        video = vae.decode(latents.to(vae_dtype), generator=generator)
-        del latents
-        return video
+        with span("decode video"):
+            final = payload.video_grid
+            latents = unpack_video_latents(
+                payload.latents,
+                final.latent_frames,
+                final.latent_height,
+                final.latent_width,
+                self.geometry.transformer_patch_size,
+                self.geometry.transformer_patch_size_t,
+            )
+            latents = denormalize_video_latents(
+                latents, vae.latents_mean, vae.latents_std, vae.config.scaling_factor
+            )
+            generator = torch.Generator(device=self.device).manual_seed(payload.seed)
+            vae_dtype = next(vae.parameters()).dtype
+            video = vae.decode(latents.to(vae_dtype), generator=generator)
+            del latents
+            return video
 
     @torch.no_grad()
     def decode_audio_latents(self, audio_vae, vocoder, payload):
         """Decode finished audio latents into a GPU audio waveform."""
-        audio_latents = denormalize_audio_latents(
-            payload.audio_latents, audio_vae.latents_mean, audio_vae.latents_std
-        )
-        audio_latents = unpack_audio_latents(audio_latents, payload.audio_grid.mel_bins)
-        generated_mel = audio_vae.decode(
-            audio_latents.to(next(audio_vae.parameters()).dtype)
-        )
-        del audio_latents
-        with _cudnn_deterministic_lock:
-            previous_cudnn_deterministic = torch.backends.cudnn.deterministic
-            previous_cudnn_benchmark = torch.backends.cudnn.benchmark
-            if self.device.type == "cuda":
-                torch.backends.cudnn.deterministic = True
-                # Variable audio lengths would otherwise trigger repetitive cuDNN autotuning.
-                torch.backends.cudnn.benchmark = False
-            try:
-                audio = vocoder(generated_mel.to(next(vocoder.parameters()).dtype))
-            finally:
-                torch.backends.cudnn.deterministic = previous_cudnn_deterministic
-                torch.backends.cudnn.benchmark = previous_cudnn_benchmark
-        del generated_mel
-        return audio
+        with span("decode audio"):
+            audio_latents = denormalize_audio_latents(
+                payload.audio_latents, audio_vae.latents_mean, audio_vae.latents_std
+            )
+            audio_latents = unpack_audio_latents(audio_latents, payload.audio_grid.mel_bins)
+            generated_mel = audio_vae.decode(
+                audio_latents.to(next(audio_vae.parameters()).dtype)
+            )
+            del audio_latents
+            with _cudnn_deterministic_lock:
+                previous_cudnn_deterministic = torch.backends.cudnn.deterministic
+                previous_cudnn_benchmark = torch.backends.cudnn.benchmark
+                if self.device.type == "cuda":
+                    torch.backends.cudnn.deterministic = True
+                    # Variable audio lengths would otherwise trigger repetitive cuDNN autotuning.
+                    torch.backends.cudnn.benchmark = False
+                try:
+                    audio = vocoder(generated_mel.to(next(vocoder.parameters()).dtype))
+                finally:
+                    torch.backends.cudnn.deterministic = previous_cudnn_deterministic
+                    torch.backends.cudnn.benchmark = previous_cudnn_benchmark
+            del generated_mel
+            return audio
 
     @torch.no_grad()
     def decode_media(self, vae, audio_vae, vocoder, payload):

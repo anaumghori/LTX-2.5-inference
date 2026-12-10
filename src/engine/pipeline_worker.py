@@ -316,22 +316,22 @@ class _Worker:
                             stream.wait_event(job.ready_event)
                         if yield_event is not None:
                             stream.wait_event(yield_event)
-                        with span("decode video"):
-                            video = self.runtime.decode_video(job.payload)
-                        video_frames, video_buf = copy_video_to_host(
-                            video,
-                            stream,
-                            self._pinned_pool,
-                        )
+                        video = self.runtime.decode_video(job.payload)
+                        with span("d2h copy"):
+                            video_frames, video_buf = copy_video_to_host(
+                                video,
+                                stream,
+                                self._pinned_pool,
+                            )
                         del video
-                        with span("decode audio"):
-                            audio = self.runtime.decode_audio(job.payload)
+                        audio = self.runtime.decode_audio(job.payload)
                         job.payload = None
-                        audio_samples, audio_buf = copy_audio_to_host(
-                            audio,
-                            stream,
-                            self._pinned_pool,
-                        )
+                        with span("d2h copy"):
+                            audio_samples, audio_buf = copy_audio_to_host(
+                                audio,
+                                stream,
+                                self._pinned_pool,
+                            )
                         del audio
                     t_decode_end = time.monotonic()
                 except BaseException as error:
@@ -571,14 +571,15 @@ class _Worker:
                             self._received_queue.put(("eof", error))
                             self._main_wake.set()
                         return
-                    transfer = post_recv(
-                        self.recv_group,
-                        self.peer,
-                        envelope,
-                        self.device,
-                        recv_stream=self.recv_stream,
-                        recv_pool=self.recv_pool,
-                    )
+                    with span("p2p recv"):
+                        transfer = post_recv(
+                            self.recv_group,
+                            self.peer,
+                            envelope,
+                            self.device,
+                            recv_stream=self.recv_stream,
+                            recv_pool=self.recv_pool,
+                        )
                     header = transfer.header
                     if header.seq != self.inbound_seq + 1:
                         raise RuntimeError(
@@ -855,15 +856,16 @@ class _Worker:
             seq=seq,
             **fields,
         )
-        send = post_send(
-            self.send_group,
-            self.peer,
-            self.peer_connection,
-            header,
-            list(tensors),
-            send_stream=self.send_stream,
-            send_pool=self.send_pool,
-        )
+        with span("p2p send"):
+            send = post_send(
+                self.send_group,
+                self.peer,
+                self.peer_connection,
+                header,
+                list(tensors),
+                send_stream=self.send_stream,
+                send_pool=self.send_pool,
+            )
         if send.nccl_ops > 0:
             self._packed_messages_sent += 1
             self._logical_tensors_sent += send.logical_tensors
@@ -996,7 +998,8 @@ class FrontWorker(_Worker):
 
     def _prepare(self, lane):
         t_prepare_start = time.monotonic()
-        lane.half = self.front.prepare(lane.request_id, lane.index, lane.settings)
+        with span("prepare"):
+            lane.half = self.front.prepare(lane.request_id, lane.index, lane.settings)
         prepare_s = round(time.monotonic() - t_prepare_start, 4)
         if lane.settings.image_path:
             begin_image_encoding(lane.request_id)
@@ -1217,9 +1220,10 @@ class BackWorker(_Worker):
 
     def _prepare(self, lane):
         t_prepare_start = time.monotonic()
-        lane.half, ref_tokens = self.back.prepare(
-            lane.request_id, lane.index, lane.settings, lane.num_frames
-        )
+        with span("prepare"):
+            lane.half, ref_tokens = self.back.prepare(
+                lane.request_id, lane.index, lane.settings, lane.num_frames
+            )
         prepare_s = round(time.monotonic() - t_prepare_start, 4)
         self._send({
             "kind": "prepared",
